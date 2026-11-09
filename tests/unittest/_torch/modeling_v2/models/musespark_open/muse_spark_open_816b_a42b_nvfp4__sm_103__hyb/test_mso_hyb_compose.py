@@ -1,0 +1,259 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The hybrid target's S0 plan: the TEP (sm103, 4) composition on the group view, cut to the S0 allowlist, agreed
+over the group and over the attention-DP world (B4). CPU only: the TP agreements run on a stubbed ``Distributed``.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb import (  # noqa: E501
+    group_view,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb import (  # noqa: E501
+    levers as hyb_levers,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb import (  # noqa: E501
+    modeling as hyb,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep import (  # noqa: E501
+    dispatch,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep import (  # noqa: E501
+    levers as tep_levers,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.modeling import (  # noqa: E501
+    TARGET_PATHS,
+)
+from tensorrt_llm.mapping import Mapping
+
+pytestmark = pytest.mark.cpu_only
+
+SM103 = (10, 3)
+#: The S0 plan on sm103 with the MNNVL o_proj all-reduce: the (103, 4) composition's allowlisted levers whose every
+#: dependency is allowlisted too. boundary_early_release / capture_fold need projection_gathers (row 17-18) and
+#: batch_dense_gemms needs boundary_early_release, so the attention edge (row 12) is empty in S0.
+S0_SM103 = frozenset(
+    {
+        "preattn_prep",
+        "context_prep",
+        "swa_paged_decode",
+        "swa_block",
+        "full_attention_prep_append",
+        "full_attention_split_kv",
+        "full_attention_prep_fold",
+        "multi_request_split_kv",
+        "multi_request_prep_append",
+        "decode_kv_splits",
+        "dense_gemms",
+        "post_attention_hop",
+    }
+)
+
+
+def adp_mapping(world, rank=0):
+    return Mapping(
+        world_size=world, rank=rank, gpus_per_node=4, tp_size=world, moe_ep_size=world, enable_attention_dp=True
+    )
+
+
+class _Group:
+    """One TP group of the stubbed ``Distributed``: every rank lists ``items`` unless ``others`` rewrites them."""
+
+    def __init__(self, size, others=None):
+        self.size, self.others, self.calls = size, others, 0
+
+    def tp_allgather(self, items, small_payload=False):
+        self.calls += 1
+        rewrite = self.others or (lambda rank, listed: listed)
+        return [list(items)] + [rewrite(rank, list(items)) for rank in range(1, self.size)]
+
+
+@pytest.fixture
+def distributed(monkeypatch):
+    """``dispatch.Distributed.get(mapping)``: a ``_Group`` per TP size (recorded), optionally rewriting other ranks."""
+    groups = {}
+    rewrite = {}
+
+    class _Distributed:
+        @staticmethod
+        def get(mapping):
+            size = int(mapping.tp_size)
+            return groups.setdefault(size, _Group(size, rewrite.get(size)))
+
+    monkeypatch.setattr(dispatch, "Distributed", _Distributed)
+    return SimpleNamespace(groups=groups, rewrite=rewrite)
+
+
+@pytest.fixture
+def composable(monkeypatch):
+    """A deployment compose accepts: DFlash K=7, NVFP4, preconditions met (structural facts only)."""
+    monkeypatch.setattr(dispatch, "dflash_linear", lambda spec: True)
+    monkeypatch.setattr(dispatch, "nvfp4_checkpoint", lambda cfg: True)
+    monkeypatch.setattr(dispatch, "missing_preconditions", lambda *args: [])
+    return SimpleNamespace(mapping=adp_mapping(8, 5), spec_config=None, quant_config=None)
+
+
+# ------------------------------------------------------------------------------------------- the lever set
+def test_s0_served_set_on_sm103():
+    base = TARGET_PATHS[(103, 4)].served
+    assert hyb_levers.served(base, dispatch.DEPENDS_ON) == S0_SM103
+    assert hyb.hyb_compositions()[(103, 4)].served == S0_SM103
+    assert set(hyb.hyb_compositions()) == {(103, 4)}
+
+
+def test_without_mnnvl_o_proj_the_hop_is_dropped():
+    served = hyb.hyb_compositions(mnnvl_o_proj=False)[(103, 4)].served
+    assert served == S0_SM103 - {"post_attention_hop"}
+    why = hyb_levers.left_out(TARGET_PATHS[(103, 4)].served, dispatch.DEPENDS_ON, mnnvl_o_proj=False)
+    assert "MNNVL" in why["post_attention_hop"]
+
+
+def test_served_is_closed_and_inside_the_allowlist():
+    for key in ((103, 4), (107, 4)):
+        served = hyb_levers.served(TARGET_PATHS[key].served, dispatch.DEPENDS_ON)
+        assert served <= hyb_levers.HYB_S0_LEVERS
+        assert dispatch.closure(served) == served
+        assert not served & hyb_levers.LAZY_COLLECTIVE_LEVERS
+        assert not served & frozenset(hyb_levers.REFUSED)
+
+
+def test_every_lever_left_out_has_a_reason():
+    base = TARGET_PATHS[(103, 4)].served
+    out = hyb_levers.left_out(base, dispatch.DEPENDS_ON)
+    assert set(out) == set(base) - S0_SM103
+    assert "B3" in out["multi_request_post_attention_hop"]
+    assert "projection_gathers" in out["boundary_early_release"]
+    assert "boundary_early_release" in out["batch_dense_gemms"]
+    assert out["draft_head"].startswith("rows 15-16") and out["drafter_hops"].startswith("rows 13-14")
+    assert out["finalize_transport"].startswith("rows 17-18") and out["context_sequence_parallel"].startswith("row 19")
+
+
+def test_refused_names_are_registered_levers():
+    assert set(hyb_levers.REFUSED) <= dispatch.FAST_PATH_NAMES
+    assert hyb_levers.HYB_S0_LEVERS <= dispatch.FAST_PATH_NAMES
+    assert not set(hyb_levers.REFUSED) & hyb_levers.HYB_S0_LEVERS
+
+
+# ------------------------------------------------------------------------------------------ knob filtering
+def _filter(snapshot, require):
+    return hyb_levers.filter_snapshot(
+        snapshot, S0_SM103, dispatch.FAST_PATH_NAMES, tep_levers.PREFIX, tep_levers.SEP, require=require
+    )
+
+
+def test_knob_outside_s0_dropped_under_auto():
+    snapshot = {
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD": "on",
+        "MUSESPARK_OPEN_LEVER_FINALIZE_TWO_SHOT__MIN_ROWS": "96",
+        "MUSESPARK_OPEN_LEVER_SWA_BLOCK": "off",
+        "MUSESPARK_OPEN_LEVER__ROLE": "gen",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+    }
+    kept, dropped = _filter(snapshot, require=False)
+    assert kept == {
+        "MUSESPARK_OPEN_LEVER_SWA_BLOCK": "off",
+        "MUSESPARK_OPEN_LEVER__ROLE": "gen",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+    }
+    assert len(dropped) == 2 and any("DRAFT_HEAD" in d and "rows 15-16" in d for d in dropped)
+
+
+def test_knob_outside_s0_is_an_error_under_require():
+    with pytest.raises(ValueError, match="MUSESPARK_OPEN_LEVER_DRAFT_HEAD=on"):
+        _filter({"MUSESPARK_OPEN_LEVER_DRAFT_HEAD": "on"}, require=True)
+
+
+def test_unknown_knob_left_for_compose():
+    kept, dropped = _filter({"MUSESPARK_OPEN_LEVER_NOT_A_LEVER": "on"}, require=True)
+    assert kept and not dropped
+
+
+# --------------------------------------------------------------------------------------- compose on a view
+def test_world_mapping_would_pick_the_two_tray_composition(composable):
+    """The seam's reason: on the attention-DP world (tp 8 over two trays of 4) TEP's table keys (103, 8)."""
+    assert dispatch.composition(composable, TARGET_PATHS, SM103) is TARGET_PATHS[(103, 8)]
+    assert dispatch.composition(composable, hyb.hyb_compositions(), SM103) is None
+    world16 = SimpleNamespace(mapping=adp_mapping(16, 3), spec_config=None, quant_config=None)
+    assert dispatch.composition(world16, TARGET_PATHS, SM103) is None
+
+
+@pytest.mark.parametrize("world", [4, 8, 16])
+def test_group_view_picks_the_one_tray_tp4_composition(composable, world):
+    view = group_view.group_mapping(adp_mapping(world, world - 1))
+    viewed = dispatch.with_comm_mapping(composable, view)
+    assert viewed.mapping is view and viewed.spec_config is None
+    assert dispatch.composition(viewed, hyb.hyb_compositions(), SM103) == hyb.hyb_compositions()[(103, 4)]
+
+
+def test_comm_mapping_view_is_read_only(composable):
+    viewed = dispatch.with_comm_mapping(composable, "view")
+    with pytest.raises(AttributeError, match="read-only"):
+        viewed.mapping = None
+    assert composable.mapping != "view"
+
+
+def test_compose_on_the_group_view_plans_s0_agreed_over_the_group(composable, distributed):
+    view = group_view.group_mapping(adp_mapping(8, 5))
+    plan = dispatch.compose(
+        None,
+        composable,
+        ModelingV2Mode.AUTO,
+        hyb.hyb_compositions(),
+        SM103,
+        max_batch_size=16,
+        snapshot={},
+        comm_mapping=view,
+    )
+    assert plan.paths and plan.paths <= S0_SM103
+    assert plan.levers.deployment.tp == 4 and plan.levers.deployment.sm == 103
+    # One agreement, over the group's 4 ranks (not the world's 8).
+    assert set(distributed.groups) == {4} and distributed.groups[4].calls == 1
+    assert plan.rank0 is False  # tp_rank 1 in its group
+
+
+def test_compose_without_the_view_finds_no_hybrid_composition(composable, distributed):
+    plan = dispatch.compose(
+        None, composable, ModelingV2Mode.AUTO, hyb.hyb_compositions(), SM103, snapshot={}
+    )
+    assert plan is dispatch.NO_PATHS
+    with pytest.raises(ValueError, match="require"):
+        dispatch.compose(None, composable, ModelingV2Mode.REQUIRE, hyb.hyb_compositions(), SM103, snapshot={})
+
+
+# -------------------------------------------------------------------------------------------------- B4
+def _plan(*names):
+    return dispatch.plan_of(*names)
+
+
+def test_world_agreement_clean(distributed):
+    hyb.agree_world(adp_mapping(8, 0), _plan("preattn_prep"), SM103, None)
+    assert distributed.groups[8].calls == 1
+
+
+def test_world_agreement_one_group_disagrees(distributed):
+    plan = _plan("preattn_prep", "dense_gemms")
+    other = _plan("preattn_prep")
+    distributed.rewrite[8] = lambda rank, items: hyb.plan_items(other, SM103) if rank >= 4 else items
+    with pytest.raises(ValueError, match="groups disagree on the plan"):
+        hyb.agree_world(adp_mapping(8, 0), plan, SM103, None)
+
+
+def test_world_agreement_carries_a_compose_error(distributed):
+    distributed.rewrite[8] = lambda rank, items: items + ["compose error: lever table: boom"] if rank == 6 else items
+    with pytest.raises(ValueError, match="boom"):
+        hyb.agree_world(adp_mapping(8, 0), _plan("preattn_prep"), SM103, None)
+
+
+def test_world_agreement_raises_its_own_compose_error(distributed):
+    with pytest.raises(ValueError, match="mine"):
+        hyb.agree_world(adp_mapping(8, 0), dispatch.NO_PATHS, SM103, "mine")
+
+
+def test_plan_items_name_the_composition_and_levers():
+    items = hyb.plan_items(_plan("preattn_prep"), SM103)
+    assert items[0].endswith("composition sm103 tp4") and "preattn_prep" in items[1]
