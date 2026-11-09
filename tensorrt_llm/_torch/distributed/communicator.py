@@ -216,6 +216,13 @@ class Distributed(ABC):
     def cp_allgather(self, obj, *, small_payload: bool = False):
         pass
 
+    def adp_group_allgather(self, obj, group_ranks: List[int]):
+        """Allgather over one attention-DP group (adp_groups; ``group_ranks`` = the group's world ranks in
+        attention-TP order, this rank included). Collective over the group's ranks only. Only MPIDist implements it:
+        the disaggregated transceiver's group consensus then runs without a world-wide collective."""
+        raise NotImplementedError(
+            f"{type(self).__name__} has no attention-DP group all-gather")
+
     def tp_cp_allgather(self, obj, *, small_payload: bool = False):
         """Allgather across both TP and CP dimensions.
 
@@ -700,6 +707,24 @@ class MPIDist(Distributed):
         self._cp_comm = None
         self._tp_comm = None
         self._pp_comm = None
+        # Attention-DP group communicators (adp_groups), keyed by the group's world ranks.
+        self._adp_group_comms = {}
+
+    def adp_group_allgather(self, obj, group_ranks: List[int]):
+        key = tuple(int(r) for r in group_ranks)
+        if self.rank not in key:
+            raise ValueError(
+                f"rank {self.rank} is not in attention-DP group {list(key)}")
+        if len(key) == 1:
+            return [obj]
+        comm = self._adp_group_comms.get(key)
+        if comm is None:
+            # Create_group is collective over the group's ranks only (not the world), so the ranks of one group can
+            # create it on their first (lockstep) call without the other groups.
+            self._validate_world_size()
+            comm = mpi_comm().Create_group(mpi_comm().group.Incl(list(key)))
+            self._adp_group_comms[key] = comm
+        return safe_allgather(comm, obj)
 
     def _validate_world_size(self):
         """Validate world size before creating sub-communicators to prevent segfaults."""

@@ -12,7 +12,10 @@ groups the tp ranks into ``tp_size // t`` groups of ``t`` consecutive ranks:
   (KV cache included), and the attention output projection all-reduces over the group;
 * the routed experts stay expert-parallel over all ranks: each rank of a group dispatches a ``1 / t`` slice of the
   group's rows and the group all-gathers the MoE output, so every rank of a group holds the same bytes;
-* every other module keeps attention DP's layout (replicated weights, no reduction).
+* every other module keeps attention DP's layout (replicated weights, no reduction);
+* disaggregated serving (Python KV transceiver only): each rank advertises ``dp_size = tp_size // t`` and
+  ``dp_rank = group``, so a TP-``t`` peer's rank ``r`` pairs with rank ``r`` of a group (one head shard each, whole-page
+  copies), and the ranks of a group agree on transfer completion through a group-scoped consensus.
 
 With the switch unset (or 1) every helper here returns the stock attention-DP answer, so the stock paths are unchanged.
 ``t == tp_size`` (one group) is attention TP over every rank with the experts dispatched by row slices (the 1-node test
@@ -258,14 +261,41 @@ def unsupported_with_groups(*, kv_connector: bool = False, kv_transceiver: bool 
 
     * a KV cache connector (the Mooncake store): only the store worker's page keys are group-aware; the scheduler
       side (prefix lookups, load completions) runs per rank, so the ranks of a group could schedule differently;
-    * the disaggregated KV cache transceiver: it assumes one KV shard per attention-DP rank (H4 makes it group-aware).
+    * ``kv_transceiver``: a disaggregated KV cache transceiver that is NOT group-aware. Only the Python transceiver
+      (``KvCacheTransceiverV2``, ``transceiver_runtime: PYTHON``) is: its rank info advertises the group layout and
+      its gen/ctx transfer consensus runs over the group (H4). The C++ transceiver has no group notion.
     """
     reasons = []
     if kv_connector:
         reasons.append("a KV cache connector (e.g. the Mooncake store) is not group-aware yet")
     if kv_transceiver:
-        reasons.append("the disaggregated KV cache transceiver is not group-aware yet (H4)")
+        reasons.append("only the Python KV cache transceiver (transceiver_runtime PYTHON, NIXL) is group-aware")
     return "; ".join(reasons) or None
+
+
+def group_world_ranks(mapping: Any, environ: Optional[Mapping[str, str]] = None) -> List[int]:
+    """The world ranks of this rank's attention group, in attention-TP order (``[rank]`` when not grouped).
+
+    The groups are consecutive tp ranks (``group_tp_ranks``); ``mapping.tp_group`` maps tp ranks to world ranks."""
+    t = group_attn_tp(mapping, environ)
+    if t <= 1:
+        return [int(mapping.rank)]
+    tp_group = list(getattr(mapping, "tp_group", range(int(mapping.tp_size))))
+    return [int(tp_group[r]) for r in group_tp_ranks(dp_rank(mapping, environ), t)]
+
+
+def group_dp_target(target: Optional[int], num_groups: int) -> Optional[int]:
+    """An explicit ``scheduling_params.attention_dp_rank`` under attention-DP groups: it is a GROUP index.
+
+    Returns ``target`` when it addresses a group (``0 <= target < num_groups``), None when it is unset or out of range
+    (the router then load-balances the request instead of raising IndexError / landing on an unrelated group)."""
+    if target is None:
+        return None
+    try:
+        t = int(target)
+    except (TypeError, ValueError):
+        return None
+    return t if 0 <= t < num_groups else None
 
 
 def check_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:

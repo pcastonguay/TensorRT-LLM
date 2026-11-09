@@ -25,6 +25,7 @@ import torch
 
 import tensorrt_llm.bindings
 from tensorrt_llm import logger
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.disaggregation.base import CacheExtent, CacheKind, Chunk, TokenRange
 from tensorrt_llm._torch.disaggregation.base.agent import use_pure_python_transfer_agent
 from tensorrt_llm._torch.disaggregation.base.transfer import (
@@ -231,6 +232,13 @@ def _validate_fp4_mla_bridge_profile(
 
 
 class KvCacheTransceiverV2(KvCacheTransceiver):
+    # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t): this transceiver is group-aware (the executor refuses
+    # any other transceiver in group mode). Class-level stock defaults: 1 = not grouped, so objects built without
+    # __init__ (test doubles) and every switch-off run take the stock sync paths unchanged.
+    supports_adp_groups = True
+    _adp_group_tp = 1
+    _adp_group_ranks: Optional[List[int]] = None
+
     @property
     def consumes_transfer_buffer(self) -> bool:
         return False
@@ -332,7 +340,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             f"KvCacheTransceiverV2 setup: rank={rank} TransferWorker ready; "
             "broadcast context endpoint (collective)"
         )
-        self._dp_rank = mapping.tp_rank if mapping.enable_attention_dp else 0
+        # Attention-DP rank; under attention-DP groups the group index (adp_groups.dp_rank; tp_rank when unset).
+        self._dp_rank = adp_groups.dp_rank(mapping) if mapping.enable_attention_dp else 0
         self._context_info_endpoint = self._broadcast_context_endpoint()
         self._init_sync_policy()
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} exchange rank info (collective)")
@@ -357,8 +366,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # except under attention DP where the local count already is the total.
         # Helix CP ranks hold disjoint block sets, so they scale the request
         # total the same way TP shards do (metric only).
+        # Attention-DP groups hold a 1/t head shard per rank (adp_groups.attn_tp_size: 1 under plain ADP).
         self._kv_size_rank_factor = (
-            1 if mapping.enable_attention_dp else max(1, mapping.tp_size * mapping.cp_size)
+            adp_groups.attn_tp_size(mapping)
+            if mapping.enable_attention_dp
+            else max(1, mapping.tp_size * mapping.cp_size)
         )
 
         # Sticky role markers; flip True once any session opens, used to short-circuit
@@ -401,6 +413,43 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._gen_allgather: Callable = (
             pp_allgather if m.enable_attention_dp else self._dist.allgather
         )
+        t = adp_groups.group_attn_tp(m) if m.enable_attention_dp else 1
+        if t > 1:
+            self._init_group_sync_policy(t)
+
+    def _init_group_sync_policy(self, t: int) -> None:
+        """Attention-DP groups (H4): the t ranks of a group hold the head shards of the same requests and run in
+        lockstep, so they must declare a transfer complete (or failed) in the same iteration. Plain ADP decides per
+        rank (no collective); grouped mode runs the gen AND ctx consensus over the group's ranks only (one
+        intra-group all-gather, never a world collective: the ranks of a group enter it symmetrically because they
+        admit and schedule the same requests). pp == cp == 1 is guaranteed by adp_groups.topology_mismatch."""
+        if isinstance(self._kv_cache_manager, MambaHybridCacheManager):
+            raise ValueError(
+                f"{adp_groups.ENV}={t}: the disaggregated transceiver does not support recurrent-state (Mamba) "
+                "caches under attention-DP groups"
+            )
+        if getattr(self, "_fp4_mla_bridge_enabled", False):
+            raise ValueError(f"{adp_groups.ENV}={t}: the FP4 MLA ownership bridge is not group-aware")
+        self._adp_group_tp = t
+        self._adp_group_ranks = adp_groups.group_world_ranks(self._mapping)
+        try:
+            # Collective at init on every rank: creates the group communicator before the first transfer.
+            self._group_allgather(None)
+        except NotImplementedError as err:
+            raise ValueError(
+                f"{adp_groups.ENV}={t}: the disaggregated transceiver needs an attention-DP group all-gather "
+                f"({err}); run with MPI (not TLLM_DISABLE_MPI / Ray)"
+            ) from err
+        self._gen_need_sync = True
+        self._gen_allgather = self._group_allgather
+        logger.info(
+            f"KvCacheTransceiverV2: attention-DP groups of {t} (rank {self._mapping.rank}: group "
+            f"{self._dp_rank} = world ranks {self._adp_group_ranks}); transfer consensus over the group"
+        )
+
+    def _group_allgather(self, obj):
+        """All-gather over this rank's attention-DP group (grouped mode only)."""
+        return self._dist.adp_group_allgather(obj, self._adp_group_ranks)
 
     def _exchange_rank_info(self):
         endpoints = cast(list, self._dist.allgather(self._transfer_worker.sender_endpoint))
@@ -645,6 +694,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return True
 
     def _ctx_consensus(self, local_ids: list) -> list:
+        if self._adp_group_tp > 1:
+            # Attention-DP groups: the group's ranks hold the head shards of the same requests (pp == 1).
+            return _find_consensus_request_ids(self._group_allgather(local_ids), self._adp_group_tp)
         # TP consensus: ensure all TP ranks have peer info
         sync_size = self._dist.tp_size if self._ctx_need_tp_sync else 1
         all_ranks = self._dist.tp_allgather(local_ids) if self._ctx_need_tp_sync else [local_ids]
@@ -669,6 +721,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         sync_size = (
             self._mapping.pp_size if self._mapping.enable_attention_dp else self._mapping.world_size
         )
+        if self._adp_group_tp > 1:
+            # Attention-DP groups: every rank of the group (pp == 1); _gen_allgather is the group all-gather.
+            sync_size = self._adp_group_tp
         all_ranks = self._gen_allgather(local_ids) if self._gen_need_sync else [local_ids]
         return _find_consensus_request_ids(all_ranks, sync_size)
 
@@ -774,6 +829,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _ctx_consensus_outcome(self, to_process, cancelled, failed, completed, locally_quiesced):
         # TP first, then PP. A local timeout remains nonterminal, so it is
         # represented by the absence of that request from completed.
+        if self._adp_group_tp > 1:
+            # Attention-DP groups: the group's ranks retire a send together (pp == 1).
+            return self._consensus_outcome(
+                to_process, cancelled, failed, completed, self._group_allgather, True, locally_quiesced
+            )
         c, f, d, q = self._consensus_outcome(
             to_process,
             cancelled,

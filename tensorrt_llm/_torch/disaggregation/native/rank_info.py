@@ -18,6 +18,7 @@ from typing import List, Optional
 
 import msgpack
 
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
@@ -96,8 +97,12 @@ class RankInfo:
             tp_rank=m.tp_rank,
             pp_size=m.pp_size,
             pp_rank=m.pp_rank,
-            dp_size=m.tp_size if enable_attention_dp else m.dp_size,
-            dp_rank=m.tp_rank if enable_attention_dp else 0,
+            # Under attention DP every rank is its own DP rank (tp_size DP ranks), unless attention-DP groups
+            # (adp_groups, TRTLLM_ADPTP_ATTN_TP=t) put t ranks of attention TP in each: then tp_size // t DP ranks,
+            # this rank's group as dp_rank, and tp_size_per_dp_group = t (a TP-t peer pairs rank r <-> rank r of a
+            # group). The helpers return tp_size / tp_rank when the switch is unset.
+            dp_size=adp_groups.dp_size(m) if enable_attention_dp else m.dp_size,
+            dp_rank=adp_groups.dp_rank(m) if enable_attention_dp else 0,
             cp_size=m.cp_size,
             cp_rank=m.cp_rank,
             device_id=device_id,

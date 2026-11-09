@@ -7,6 +7,7 @@ from typing import Any, Dict, List, NamedTuple, Optional
 
 import tensorrt_llm
 from tensorrt_llm import logger
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm.bindings import WorldConfig
 from tensorrt_llm.llmapi.llm_args import (_CACHE_TRANSCEIVER_BACKEND_ENV_VARS,
@@ -181,6 +182,17 @@ def create_kv_cache_transceiver(
             "Using UCX kv-cache transceiver. If your devices are not in the same domain, please consider setting "
             "UCX_CUDA_IPC_ENABLE_MNNVL=n, UCX_RNDV_SCHEME=put_zcopy and/or unset UCX_NET_DEVICES upon server "
             "hangs or lower-than-expected performance.")
+
+    # Attention-DP groups (TRTLLM_ADPTP_ATTN_TP): only the Python transceiver advertises the group layout and runs
+    # the group-scoped transfer consensus; the C++ CacheState has no group notion. Fail closed.
+    if (adp_groups.is_grouped(mapping)
+            and (cache_transceiver_config.transceiver_runtime != "PYTHON"
+                 or cache_transceiver_config.backend != "NIXL")):
+        raise ValueError(
+            f"{adp_groups.ENV}={adp_groups.group_attn_tp(mapping)}: attention-DP groups need "
+            "cache_transceiver_config transceiver_runtime: PYTHON with backend: NIXL, got "
+            f"transceiver_runtime={cache_transceiver_config.transceiver_runtime!r}, "
+            f"backend={cache_transceiver_config.backend!r}")
 
     # Select transceiver implementation based on transceiver_runtime.
     # transceiver_runtime == None or "CPP" -> use C++ transceiver (default)

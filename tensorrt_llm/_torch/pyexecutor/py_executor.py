@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import atexit
+import copy
 import dataclasses
 import datetime
 import math
@@ -564,11 +565,13 @@ class PyExecutor:
                                  and adp_groups.check_enabled())
         if self._adp_group_tp > 1:
             # Not group-aware yet: a KV connector (e.g. the Mooncake store: per-rank prefix lookups and load
-            # completions can make the ranks of a group schedule differently) and the disaggregated KV
-            # transceiver (assumes one KV shard per attention-DP rank). Refuse them before anything starts.
+            # completions can make the ranks of a group schedule differently) and any disaggregated KV
+            # transceiver but the Python one (H4: KvCacheTransceiverV2 advertises the group layout and runs the
+            # transfer consensus over the group). Refuse them before anything starts.
             why = adp_groups.unsupported_with_groups(
                 kv_connector=kv_connector_manager is not None,
-                kv_transceiver=kv_cache_transceiver is not None)
+                kv_transceiver=(kv_cache_transceiver is not None and not getattr(
+                    kv_cache_transceiver, "supports_adp_groups", False)))
             if why is not None:
                 raise ValueError(f"{adp_groups.ENV}={self._adp_group_tp}: {why}")
         self.sampler = sampler
@@ -6292,7 +6295,34 @@ class PyExecutor:
                                    > 1) and self.dist.rank > 0:
             attach_py_objects_to_requests(new_requests, py_request_objects)
 
+        if getattr(self, "_adp_group_tp", 1) > 1:
+            self._check_group_dp_targets(new_requests)
         waiting_queue.add_requests(new_requests)
+
+    def _check_group_dp_targets(self, new_requests) -> None:
+        """Attention-DP groups: an explicit ``scheduling_params.attention_dp_rank`` is a GROUP index (the router and
+        the admission caps index per-group states). One out of range (e.g. a tp rank) is dropped with a warning, so
+        the request is load-balanced instead of raising IndexError in the router or landing on an unrelated group.
+        Runs on every rank on the broadcast requests (same decision everywhere)."""
+        num_groups = self.dist.tp_size // self._adp_group_tp
+        for item in new_requests:
+            request = getattr(item, "request", None)
+            params = getattr(request, "py_scheduling_params", None)
+            target = getattr(params, "attention_dp_rank", None)
+            if target is None or adp_groups.group_dp_target(target, num_groups) is not None:
+                continue
+            logger.warning(
+                f"request {getattr(item, 'id', '?')}: attention_dp_rank={target} is not an attention-DP group "
+                f"index (0..{num_groups - 1} under {adp_groups.ENV}={self._adp_group_tp}); routing it by load")
+            if dataclasses.is_dataclass(params):
+                params = dataclasses.replace(params,
+                                             attention_dp_rank=None,
+                                             attention_dp_relax=True)
+            else:
+                params = copy.copy(params)
+                params.attention_dp_rank = None
+                params.attention_dp_relax = True
+            request.py_scheduling_params = params
 
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
