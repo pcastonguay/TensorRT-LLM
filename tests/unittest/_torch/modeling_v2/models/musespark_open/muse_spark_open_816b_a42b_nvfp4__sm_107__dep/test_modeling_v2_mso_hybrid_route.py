@@ -129,7 +129,7 @@ def test_tep_unaffected_by_the_switch(env, world):
     """The switch only regroups attention DP: a TEP mapping routes to the TEP target whatever it says."""
     env(t=4, enable_dep=True)
     assert not routing._hybrid(_mapping(world, adp=False))
-    assert _route(_mapping(world, adp=False)).__name__ == _load.TEP_CLASS
+    assert _route(_mapping(world, adp=False)).__name__ == _load.TEP_CLASS_SM107
 
 
 def test_hybrid_precedes_dep(env, monkeypatch):

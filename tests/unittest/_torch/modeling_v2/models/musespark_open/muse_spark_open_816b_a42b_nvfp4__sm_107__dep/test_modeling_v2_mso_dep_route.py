@@ -121,7 +121,7 @@ def test_another_checkpoint_shape_is_not_routed(dep_switch):
 @pytest.mark.parametrize("world", [4, 8])
 def test_tep_routes_as_before(dep_switch, enable, sm, world):
     dep_switch(enable=enable)
-    assert _route(_mapping(world, adp=False), sm=sm).__name__ == _load.TEP_CLASS
+    assert _route(_mapping(world, adp=False), sm=sm).__name__ == _load.tep_class(sm)
 
 
 def test_route_and_target_agree_on_the_topology():

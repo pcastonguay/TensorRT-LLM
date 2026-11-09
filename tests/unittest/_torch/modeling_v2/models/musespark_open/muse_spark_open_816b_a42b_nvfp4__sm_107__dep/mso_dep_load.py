@@ -21,6 +21,13 @@ FAMILY = f"{PKG}.models.musespark_open"
 TEP = "muse_spark_open_816b_a42b_nvfp4__sm_103__tep"
 DEP = "muse_spark_open_816b_a42b_nvfp4__sm_107__dep"
 TEP_CLASS = "ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep"
+#: Since #21754 (separate sm103 / sm107 TEP targets) a TEP mapping on sm107 routes to the sm107 target.
+TEP_CLASS_SM107 = "ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Tep"
+
+
+def tep_class(sm) -> str:
+    """The TEP target class a TEP mapping on ``sm`` (a capability tuple) routes to."""
+    return TEP_CLASS_SM107 if tuple(sm) == (10, 7) else TEP_CLASS
 DEP_CLASS = "ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep"
 
 

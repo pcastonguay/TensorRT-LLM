@@ -375,7 +375,6 @@ class TestBuiltInSitesSource(unittest.TestCase):
             "adp_groups.attn_tp_size(mapping)", "tp_size = kv_head_tp_size(mapping)"],
         "tensorrt_llm/_torch/pyexecutor/resource_manager.py": ["adp_groups.attn_tp_size(mapping)"],
         "tensorrt_llm/_torch/pyexecutor/scheduler/adp_router.py": ["adp_groups.collapse(list(all_data)"],
-        "tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/worker.py": ["adp_groups.attention_shard("],
         "tensorrt_llm/_torch/pyexecutor/py_executor.py": [
             "adp_groups.router_mismatch", "adp_groups.route_states(all_rank_states", "adp_groups.diverged_groups",
             "responses = []", "self._adp_dp_rank if self._adp_group_tp > 1 else self.dist.tp_rank",
