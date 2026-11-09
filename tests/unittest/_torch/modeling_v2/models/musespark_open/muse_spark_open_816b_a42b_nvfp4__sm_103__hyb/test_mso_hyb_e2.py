@@ -161,6 +161,7 @@ def test_factory_receives_the_old_mlp_geometry():
             HIDDEN, INTER, False, torch.float32
         )
         assert c["activation"] is F.silu
+        assert c["reduce_output"] is False  # no AllReduce of its own: it takes the o_proj's
         assert c["config"].mapping.tp_size == T and list(c["config"].mapping.tp_group) == [4, 5, 6, 7]
         assert c["config"].extra_attrs is draft.model_config.extra_attrs
 

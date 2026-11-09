@@ -120,9 +120,12 @@ def install_mlp_tp(draft_model: Any, world: Any, attn_tp: int, factory: Optional
             dtype=old.gate_up_proj.dtype,
             config=config,
             layer_idx=old.layer_idx,
+            # No AllReduce of its own (a non-NCCL config strategy would allocate a workspace): the down projection
+            # reduces on the drafter o_proj's -- same group and strategy, its MNNVL workspace shared per mapping.
+            reduce_output=False,
         )
-        # Same group and strategy as the attention's reduce (and its MNNVL workspace, shared per mapping).
         new.down_proj.all_reduce = o_proj.all_reduce
+        new.down_proj.reduce_output = True
         layer.mlp = new
         # The stock decoder-layer forward (not the block decode) must reduce the MLP now.
         if hasattr(layer, "disable_mlp_allreduce"):
