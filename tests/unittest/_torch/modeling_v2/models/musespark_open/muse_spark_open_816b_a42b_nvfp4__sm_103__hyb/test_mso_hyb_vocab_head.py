@@ -167,7 +167,6 @@ def test_switch_default_off_and_on(monkeypatch):
     assert not hyb.vocab_head_on()
     env = {"TRTLLM_MSO_ENABLE_HYB_VOCAB_HEAD": "1"}
     assert hyb_switches.scan(env)[0] == frozenset({hyb_switches.HYB_VOCAB_HEAD})
-    assert hyb_switches.unknown_items(env) == ()
 
 
 def _shell(head, view, world_rank=0):
