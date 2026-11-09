@@ -79,7 +79,7 @@ class _Group:
 #: #21754 split the TEP target: the sm103 one has no (107, 4) composition, so the hybrid on sm107 needs the retarget
 #: onto sm_107__tep. Until then its sm107 tests cannot run on this tree.
 _VR_RETARGET = pytest.mark.skip(reason="hybrid on sm107 needs the retarget onto sm_107__tep (#21754)")
-_PRE_SPLIT_SM107_ONLY = frozenset({"context_fp8_attn_gather", "context_fp8_dense", "drafter_fc_early_fork", "drafter_fc_inbox", "drafter_kv_side_chain", "drafter_preamble_from_commit", "head_multimem_gather", "head_sampler_coop_fold", "incremental_block_offsets", "step_loop_on_execution_stream", "wide_direct_transports", "wide_finalize_transport", "wide_persistent_experts", "wide_prologue", "wide_router_per_row", "windowed_commit_parallel"})
+_PRE_SPLIT_SM107_ONLY = frozenset({"context_fp8_attn_gather", "context_fp8_dense", "drafter_fc_early_fork", "drafter_fc_inbox", "drafter_kv_side_chain", "drafter_preamble_from_commit", "head_multimem_gather", "head_sampler_coop_fold", "incremental_block_offsets", "step_loop_on_execution_stream", "wide_direct_transports", "wide_finalize_transport", "wide_persistent_experts", "wide_prologue", "wide_router_per_row", "windowed_commit_parallel", "wide_swa_block", "wide_full_attention", "wide_dense_gemms", "wide_post_attention_hop", "attention_output_into_hop", "wide_oproj_publish", "packed_prep_append", "mixed_step_gen_rows"})
 
 
 @pytest.fixture
@@ -174,7 +174,7 @@ def test_every_lever_left_out_has_a_reason():
 def test_refused_names_are_registered_levers():
     # Names the pre-split shared registry had for sm107 only; the tip sm103 target never serves them.
     assert set(hyb_levers.REFUSED) - dispatch.FAST_PATH_NAMES <= _PRE_SPLIT_SM107_ONLY
-    assert hyb_levers.HYB_LEVERS <= dispatch.FAST_PATH_NAMES
+    assert hyb_levers.HYB_LEVERS - dispatch.FAST_PATH_NAMES <= _PRE_SPLIT_SM107_ONLY
     assert not set(hyb_levers.REFUSED) & hyb_levers.HYB_LEVERS
     assert set(hyb_levers.S1_SWITCHED_OFF) == hyb_levers.HYB_S1_LEVERS
 

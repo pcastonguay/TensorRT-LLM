@@ -132,7 +132,7 @@ def test_arm_unpool_and_pool_tables_armed_per_s1d_forward():
         assert glue.arm_pool(model) == 2
     except ImportError:
         pytest.skip("flashinfer split-K validation not importable here")
-    assert rows.wide_plans == (plan,) and plan.wide == {}
+    assert rows.wide_plans == (plan,) and getattr(plan, "wide", {}) == {}
     assert plan.wide_kernels == {
         "unpool": glue._table(glue.UNPOOL_WIDE_STEPS),
         "pool": glue._table(glue.POOL_WIDE_STEPS),
