@@ -51,13 +51,13 @@ GRAPH_TOKENS = 8
 GRAPH_REPLAYS = 3
 
 
-def _inputs(rank, seed, n):
+def _inputs(rank, seed, n, device="cuda"):
     g = torch.Generator(device="cpu").manual_seed(1000 * seed + rank)
     experts = torch.rand(n, NUM_EXPERTS, generator=g).argsort(dim=1)[:, :TOP_K].to(torch.int32)
     p0 = torch.randint(0, 256, (n, FP4_BYTES), generator=g, dtype=torch.uint8)
     p1 = torch.randint(0, 256, (n, SF_BYTES), generator=g, dtype=torch.uint8)
     p3 = torch.rand(n, TOP_K, generator=g, dtype=torch.float32)
-    return [t.cuda() for t in (experts, p0, p1, p3)]
+    return [t.to(device) for t in (experts, p0, p1, p3)]
 
 
 def _fake_moe(recv, rank):
@@ -142,6 +142,23 @@ def run_rank(world, fold):
         raise RuntimeError(f"rank {rank}: {exc!r}\n{traceback.format_exc()}") from None
 
 
+def _seed(kind, i):
+    return i if kind == "round" else (99 if kind == "prof" else 300 + i)
+
+
+def _expected_recv(dst, kind, i, n_all):
+    """Ground truth: per source rank, how many of its tokens have at least one expert on rank dst."""
+    per = NUM_EXPERTS // WORLD
+    out = []
+    for src in range(WORLD):
+        if n_all[src] == 0:
+            out.append(0)
+            continue
+        experts = _inputs(src, _seed(kind, i), n_all[src], device="cpu")[0]
+        out.append(int(((experts // per) == dst).any(dim=1).sum()))
+    return out
+
+
 def _counts(kind, i):
     if kind == "round":
         return ROUNDS[i][0]
@@ -156,7 +173,7 @@ def _canon(snap, n_all):
     """
     out = []
     for src in range(WORLD):
-        n = n_all[src]
+        n = int(n_all[src])
         if n == 0:
             out.append(torch.empty(0, dtype=torch.uint8))
             continue
@@ -183,24 +200,17 @@ def test_fold_prepare_is_bitwise_the_unfolded_a2a():
         for (kind, i, snap_a, out_a), (kind_b, i_b, snap_b, out_b) in zip(r_ref["res"], r_fold["res"]):
             assert (kind, i) == (kind_b, i_b)
             n_all = _counts(kind, i)
-            ca, cb = _canon(snap_a, n_all), _canon(snap_b, n_all)
+            recv = _expected_recv(rank, kind, i, n_all)
+            for snap in (snap_a, snap_b):
+                for src in range(WORLD):
+                    # rows [0, recv) carry real expert ids, rows past it are sanitized (both pools)
+                    assert (snap[1][src, :recv[src]] >= 0).all(), (rank, kind, i, src, recv)
+                    assert (snap[1][src, recv[src]:] == INVALID).all(), (rank, kind, i, src, recv)
+            ca, cb = _canon(snap_a, recv), _canon(snap_b, recv)
             for src in range(WORLD):
                 assert torch.equal(ca[src], cb[src]), f"rank {rank} {kind} {i}: rows from rank {src} differ"
-                # rows past the count: sanitized expert ids in both pools
-                assert (snap_a[1][src, n_all[src]:] == INVALID).all() and (snap_b[1][src, n_all[src]:] == INVALID).all()
             assert torch.equal(out_a, out_b), f"rank {rank} {kind} {i}: combine output differs"
             checked += 1
-        # Sanitize semantics (both pools): rows past each source's count carry INVALID in every slot.
-        for kind, i, snap, _ in r_ref["res"]:
-            if kind != "round":
-                continue
-            n_all = ROUNDS[i][0]
-            ids = snap[1]
-            for src in range(WORLD):
-                assert (ids[src, n_all[src]:] == INVALID).all(), (rank, i, src)
-                # every valid row was routed to this rank by at least one of its experts, or is a duplicate-free
-                # copy of the source row (dispatch sends whole rows), so it carries real expert ids
-                assert (ids[src, :n_all[src]] >= 0).all(), (rank, i, src)
         names_ref, names_fold = set(r_ref["names"]), set(r_fold["names"])
         for k in ("moeA2APrepareDispatchKernel", "moeA2APrepareCombineKernel", "moeA2ASanitizeExpertIdsKernel"):
             assert any(k in n for n in names_ref), (rank, k, names_ref)
