@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MSO hybrid target S1 on one 4-GPU GB300 node (MPI, 4 ranks = one attention-DP group of 4, real transports).
+"""MSO hybrid target S1 on one 4-GPU GB300 or sm107 node (MPI, 4 ranks = one attention-DP group of 4, real transports).
 
 * S1d row-slice unpool boundary (``hyb/unpool_rows.py``): every rank publishes its ``rows / 4`` slice of a branch into
   the row-slice transport, then every rank runs the boundary for all rows. Claimed and checked BITWISE
@@ -40,6 +40,8 @@ HIDDEN = 8192
 HYB = "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb"
 TEP = "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep"
 ROWS = (4, 8, 12, 16, 32, 64, 256, 512, 1024)
+#: The GPUs the hybrid target serves (``engagement.HYB_SMS``; review V5).
+SERVED_SMS = ((10, 3), (10, 7))
 
 
 def run_single_rank(world, func, *args):
@@ -272,8 +274,13 @@ def run_no_world_split_and_wide_hop(world, rank):
 def _run(func, *args):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"need {WORLD} GPUs, have {torch.cuda.device_count()}")
-    if torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("GB300 (sm103) only")
+    capability = tuple(torch.cuda.get_device_capability())
+    if capability not in SERVED_SMS:
+        pytest.skip(f"sm103 (GB300) or sm107 (VR) only, have {capability}")
+    if capability == (10, 7):
+        # Review V2/V5: the hybrid runs on sm107 with the built-in fused kernels on (its composition's precondition),
+        # so the built-in join at <= 32 rows is the cluster boundary there too; the workers inherit this.
+        os.environ["MUSESPARK_OPEN_SM107_FUSED_KERNELS"] = "1"
     with MPIPoolExecutor(max_workers=WORLD) as ex:
         return list(ex.map(run_single_rank, *zip(*[(WORLD, func, *args)] * WORLD)))
 

@@ -145,6 +145,49 @@ def test_targets_do_not_share_files():
                     )
 
 
+#: Review F7 (accepted by the user): the cross-target imports allowed by absolute name, as
+#: (family, importing target, imported target). The MSO hybrid target subclasses the TEP shell and runs
+#: the TEP core per attention-DP group, so it imports the TEP target directly; an edit to the TEP
+#: target reaches the hybrid one, and its tests must run on such an edit. Any other edge fails.
+_ALLOWED_TARGET_EDGES = frozenset(
+    {
+        (
+            "musespark_open",
+            "muse_spark_open_816b_a42b_nvfp4__sm_103__hyb",
+            "muse_spark_open_816b_a42b_nvfp4__sm_103__tep",
+        ),
+    }
+)
+_ABSOLUTE_TARGET_IMPORT = re.compile(
+    r"^\s*(?:from|import) tensorrt_llm\._torch\._experimental\.modeling_v2\.models\.(\w+)\.(\w+)",
+    re.MULTILINE,
+)
+
+
+def test_targets_reach_other_targets_only_by_an_allowed_edge():
+    """``test_targets_do_not_share_files`` reads relative imports; an absolute import of another
+    target's module is the same reach and is checked here, against ``_ALLOWED_TARGET_EDGES``."""
+    seen = set()
+    for arch in _ARCHS:
+        for target_dir, name in _routed_targets(arch):
+            family = target_dir.parent.name
+            for source_file in target_dir.rglob("*.py"):
+                text = source_file.read_text()
+                for match in _ABSOLUTE_TARGET_IMPORT.finditer(text):
+                    other_family, other = match.group(1), match.group(2)
+                    if (other_family, other) == (family, target_dir.name):
+                        continue  # itself, by absolute name
+                    edge = (family, target_dir.name, other)
+                    assert other_family == family and edge in _ALLOWED_TARGET_EDGES, (
+                        f"{name}: {source_file.relative_to(target_dir)} imports "
+                        f"{other_family}.{other} by absolute name; allowed edges: "
+                        f"{sorted(_ALLOWED_TARGET_EDGES)}"
+                    )
+                    seen.add(edge)
+    # An allowed edge nothing uses any more is stale: drop it.
+    assert seen == _ALLOWED_TARGET_EDGES, f"unused allowed edges: {sorted(_ALLOWED_TARGET_EDGES - seen)}"
+
+
 def test_every_entry_with_cells_has_a_test_that_drives_them():
     """A cell list nothing executes is worse than no cell list.
 

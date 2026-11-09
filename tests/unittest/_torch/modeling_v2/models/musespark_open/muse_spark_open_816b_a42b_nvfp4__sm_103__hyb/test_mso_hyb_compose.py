@@ -111,7 +111,7 @@ def test_s0_served_set_on_sm103():
     base = TARGET_PATHS[(103, 4)].served
     assert hyb_levers.served(base, dispatch.DEPENDS_ON, s1=()) == S0_SM103
     assert hyb.hyb_compositions(s1=())[(103, 4)].served == S0_SM103
-    assert set(hyb.hyb_compositions()) == {(103, 4)}
+    assert set(hyb.hyb_compositions()) == {(103, 4), (107, 4)}
 
 
 def test_s1_served_set_on_sm103_by_default(monkeypatch):
@@ -181,6 +181,104 @@ def test_switched_off_s1_knob_is_dropped_with_its_reason():
         require=False,
     )
     assert not kept and "TRTLLM_MSO_DISABLE_HYB_WIDE_HOP" in dropped[0]
+
+
+# ------------------------------------------------------------------------------------- sm107 port (review V1)
+SM107 = (10, 7)
+#: The sm107 plan: the GB300-validated levers the (107, 4) composition serves (it has no decode_kv_splits).
+SERVED_SM107 = SERVED_SM103 - {"decode_kv_splits"}
+#: The (107, 4) levers the hybrid allowlist would admit but sm107 leaves out until each is validated under groups.
+NOT_YET_ON_SM107 = frozenset(
+    {
+        "wide_swa_block",
+        "wide_full_attention",
+        "wide_dense_gemms",
+        "wide_post_attention_hop",
+        "attention_output_into_hop",
+        "wide_oproj_publish",
+        "packed_prep_append",
+        "mixed_step_gen_rows",
+    }
+)
+
+
+def test_gb300_validated_levers_are_exactly_the_sm103_plan(monkeypatch):
+    """The pinned set is what ran on GB300: the (103, 4) composition cut to the hybrid allowlist (S0 + S1)."""
+    monkeypatch.setattr(hyb_switches, "_DISABLED", frozenset())
+    assert hyb_levers.GB300_VALIDATED_LEVERS == SERVED_SM103
+    assert hyb_levers.served(TARGET_PATHS[(103, 4)].served, dispatch.DEPENDS_ON, sm=103) == SERVED_SM103
+    assert hyb_levers.HYB_LEVERS_BY_SM[103] == hyb_levers.HYB_LEVERS
+
+
+def test_sm107_is_pinned_to_the_gb300_levers(monkeypatch):
+    monkeypatch.setattr(hyb_switches, "_DISABLED", frozenset())
+    base = TARGET_PATHS[(107, 4)].served
+    served = hyb_levers.served(base, dispatch.DEPENDS_ON, sm=107)
+    assert served == SERVED_SM107 and len(served) == 12
+    assert hyb.hyb_compositions()[(107, 4)].served == SERVED_SM107
+    # Without the per-SM cut the (107, 4) closure would admit the wide / direct-publish levers.
+    assert hyb_levers.served(base, dispatch.DEPENDS_ON) - served == NOT_YET_ON_SM107
+    assert "multi_request_post_attention_hop" in served and "wide_post_attention_hop" not in served
+    # The SM107_FUSED_KERNELS precondition comes with the TEP composition.
+    assert dispatch.SM107_FUSED_KERNELS in hyb.hyb_compositions()[(107, 4)].preconditions
+
+
+def test_sm107_s1b_kill_switch(monkeypatch):
+    monkeypatch.setattr(hyb_switches, "_DISABLED", frozenset({hyb_switches.HYB_WIDE_HOP}))
+    assert hyb.hyb_compositions()[(107, 4)].served == SERVED_SM107 - S1_SM103
+
+
+def test_sm107_left_out_names_the_pin():
+    out = hyb_levers.left_out(TARGET_PATHS[(107, 4)].served, dispatch.DEPENDS_ON, sm=107)
+    for name in NOT_YET_ON_SM107:
+        assert out[name] == hyb_levers.NOT_VALIDATED_ON_SM.format(sm=107), (name, out[name])
+    assert out["step_loop_on_execution_stream"].startswith("row 21")
+    assert out["unpool_into_boundary"].startswith("rows 17-18")
+
+
+def test_sm107_wide_knob_dropped_under_auto_error_under_require():
+    snapshot = {"MUSESPARK_OPEN_LEVER_WIDE_SWA_BLOCK": "on", "MUSESPARK_OPEN_LEVER_SWA_BLOCK": "on"}
+    args = (SERVED_SM107, dispatch.FAST_PATH_NAMES, tep_levers.PREFIX, tep_levers.SEP)
+    kept, dropped = hyb_levers.filter_snapshot(snapshot, *args, require=False, sm=107)
+    assert kept == {"MUSESPARK_OPEN_LEVER_SWA_BLOCK": "on"}
+    assert len(dropped) == 1 and "sm107" in dropped[0] and "GB300" in dropped[0]
+    with pytest.raises(ValueError, match="WIDE_SWA_BLOCK"):
+        hyb_levers.filter_snapshot(snapshot, *args, require=True, sm=107)
+
+
+def test_allowlist_unknown_sm():
+    assert hyb_levers.allowlist(None) == hyb_levers.HYB_LEVERS
+    with pytest.raises(ValueError, match="sm90"):
+        hyb_levers.allowlist(90)
+
+
+@pytest.mark.parametrize("world", [4, 8, 16])
+def test_sm107_group_view_picks_the_107_tp4_composition(composable, world):
+    view = group_view.group_mapping(adp_mapping(world, world - 1))
+    viewed = dispatch.with_comm_mapping(composable, view)
+    assert dispatch.composition(viewed, hyb.hyb_compositions(), SM107) == hyb.hyb_compositions()[(107, 4)]
+    # The attention-DP world mapping (tp = world) finds none, as on sm103.
+    assert dispatch.composition(composable, hyb.hyb_compositions(), SM107) is None
+
+
+def test_sm107_compose_on_the_group_view_plans_inside_the_pin(composable, distributed, monkeypatch):
+    monkeypatch.setattr(hyb_switches, "_DISABLED", frozenset())
+    view = group_view.group_mapping(adp_mapping(8, 5))
+    plan = dispatch.compose(
+        None,
+        composable,
+        ModelingV2Mode.AUTO,
+        hyb.hyb_compositions(),
+        SM107,
+        max_batch_size=16,
+        snapshot={},
+        comm_mapping=view,
+    )
+    assert plan.paths and plan.paths <= SERVED_SM107
+    assert plan.levers.deployment.tp == 4 and plan.levers.deployment.sm == 107
+    assert set(distributed.groups) == {4}
+    items = hyb.plan_items(plan, SM107)
+    assert items[0].endswith("composition sm107 tp4")
 
 
 # ------------------------------------------------------------------------------------------ knob filtering

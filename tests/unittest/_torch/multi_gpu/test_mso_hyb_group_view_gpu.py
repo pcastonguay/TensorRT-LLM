@@ -86,7 +86,8 @@ def run_world_agreement(world, rank, case):
     if case == "one_rank_other_plan" and rank == 3:
         plan = dispatch.plan_of("preattn_prep")
     try:
-        hyb.agree_world(_world(world, rank), plan, (10, 3), error)
+        # Review V5: the device's own capability (sm103 or sm107), not a hard-coded GB300 one.
+        hyb.agree_world(_world(world, rank), plan, tuple(torch.cuda.get_device_capability()), error)
     except ValueError as exc:
         return f"raised: {exc}"
     return "agreed"

@@ -695,3 +695,24 @@ def test_decode_target_arms_the_sites_for_the_step(monkeypatch, capturing, rows,
     assert target.forward(None, input_ids=torch.zeros(rows, dtype=torch.int32)) == "hidden"
     assert seen == [[armed] * 3]
     assert all(moe._rows_armed is None for moe, _, _ in call.sites)
+
+
+def test_decode_target_logs_the_s1d_arming_once_per_captured_row_count(monkeypatch):
+    """Review G9: one ``S1d armed`` / ``S1d not armed`` line per captured row count, none on eager steps."""
+    call = _sites()
+    lines = []
+    monkeypatch.setattr(hyb._tep.DecodeTarget, "forward", lambda self, *a, **k: "hidden")
+    monkeypatch.setattr(hyb.logger, "info", lambda msg: lines.append(msg))
+    target = hyb.DecodeTarget(
+        SimpleNamespace(_plan=dispatch.plan_of("preattn_prep"), _layer_kwargs={}, _hyb_rows_unpool=call)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    for rows in (16, 16, 10, 64, 10):
+        target.forward(None, input_ids=torch.zeros(rows, dtype=torch.int32))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    target.forward(None, input_ids=torch.zeros(32, dtype=torch.int32))
+    assert lines == [
+        f"{hyb.TAG} S1d armed: captured decode step of 16 rows on the row-slice transport",
+        f"{hyb.TAG} S1d not armed: captured decode step of 10 rows has no slot layout",
+        f"{hyb.TAG} S1d armed: captured decode step of 64 rows on the row-slice transport",
+    ]

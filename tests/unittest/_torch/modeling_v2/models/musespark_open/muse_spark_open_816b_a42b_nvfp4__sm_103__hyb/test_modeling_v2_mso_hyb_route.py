@@ -3,7 +3,8 @@
 """Where an attention-DP-groups deployment of Muse Spark Open lands with the hybrid target (H3 S0). CPU only, no torch.
 
 ``routing._hybrid`` (checked after TEP, before DEP) returns the hybrid target only when it is opted in
-(``TRTLLM_MSO_ENABLE_HYB=1``, ``TRTLLM_MSO_DISABLE_HYB=1`` wins), on sm103, for the MSO shape, groups of 4 ranks,
+(``TRTLLM_MSO_ENABLE_HYB=1``, ``TRTLLM_MSO_DISABLE_HYB=1`` wins), on sm103 or on sm107 with
+``MUSESPARK_OPEN_SM107_FUSED_KERNELS=1`` (sm107 port), for the MSO shape, groups of 4 ranks,
 1, 2 or 4 groups, DPxTP4-EP(4G). Otherwise NoTarget, and with the switch unset the NoTarget text is exactly the one
 from before the target existed (the default-off guarantee).
 """
@@ -25,6 +26,7 @@ pytestmark = pytest.mark.cpu_only
 routing, engagement, switches, group_view, hyb_levers, dep_switches = _load.load()
 
 ENV = "TRTLLM_ADPTP_ATTN_TP"
+FUSED = "MUSESPARK_OPEN_SM107_FUSED_KERNELS"
 _SHAPE = dict(
     num_hidden_layers=62,
     hidden_size=8192,
@@ -63,13 +65,18 @@ def _mapping(world, adp=True, tp=None, moe_ep=None, moe_tp=1, pp=1, cp=1, rank=0
 
 @pytest.fixture
 def env(monkeypatch):
-    """``env(t=None, hyb=False, disable_hyb=False, dep=False)``."""
+    """``env(t=None, hyb=False, disable_hyb=False, dep=False, fused=None)``; ``fused`` is the value of
+    ``MUSESPARK_OPEN_SM107_FUSED_KERNELS`` (None: unset)."""
 
-    def set_(t=None, hyb=False, disable_hyb=False, dep=False):
+    def set_(t=None, hyb=False, disable_hyb=False, dep=False, fused=None):
         if t is None:
             monkeypatch.delenv(ENV, raising=False)
         else:
             monkeypatch.setenv(ENV, str(t))
+        if fused is None:
+            monkeypatch.delenv(FUSED, raising=False)
+        else:
+            monkeypatch.setenv(FUSED, fused)
         monkeypatch.delenv("TRTLLM_M31_ADPTP_ATTN_TP", raising=False)
         monkeypatch.setattr(switches, "_ENABLED", frozenset({"HYB"} if hyb else ()))
         monkeypatch.setattr(switches, "_DISABLED", frozenset({"HYB"} if disable_hyb else ()))
@@ -94,6 +101,50 @@ def test_opted_in_dp_tp4_routes_to_the_hybrid_target(env, world):
 def test_opted_in_hybrid_precedes_dep(env):
     env(t=4, hyb=True, dep=True)
     assert _route(_mapping(8), sm=SM103).__name__ == _load.HYB_CLASS
+
+
+# ---------------------------------------------------------------------------------- sm107 port (review V1/V2)
+@pytest.mark.parametrize("world", [4, 8, 16])
+@pytest.mark.parametrize("fused", ["1", "true", " ON ", "yes"])
+def test_opted_in_sm107_with_fused_kernels_routes_to_the_hybrid_target(env, world, fused):
+    env(t=4, hyb=True, fused=fused)
+    assert _route(_mapping(world), sm=SM107).__name__ == _load.HYB_CLASS
+    assert engagement.refusal(_mapping(world), SM107, True) is None
+
+
+@pytest.mark.parametrize("fused", [None, "0", "", "off", "2"])
+def test_opted_in_sm107_without_fused_kernels_keeps_the_builtin(env, fused):
+    """Review V2: the (107, 4) composition needs the built-in fused kernels; without them the built-in runs it."""
+    env(t=4, hyb=True, fused=fused)
+    with pytest.raises(_load.NoTarget, match="the hybrid target declines: sm107 without"):
+        _route(_mapping(8), sm=SM107)
+
+
+def test_opted_in_sm107_hybrid_precedes_dep(env):
+    env(t=4, hyb=True, dep=True, fused="1")
+    assert _route(_mapping(8), sm=SM107).__name__ == _load.HYB_CLASS
+
+
+@pytest.mark.parametrize("world", [4, 8, 16])
+def test_switch_unset_on_sm107_with_fused_kernels_keeps_the_builtin_refusal(env, world):
+    env(t=4, fused="1")
+    with pytest.raises(_load.NoTarget) as raised:
+        _route(_mapping(world), sm=SM107)
+    assert str(raised.value) == _BASE_TEXT.format(t=4, ws=world)
+
+
+def test_sm107_other_refusals_still_apply(env):
+    env(t=4, hyb=True, fused="1")
+    with pytest.raises(_load.NoTarget, match="8 groups; served: 1, 2, 4"):
+        _route(_mapping(32), sm=SM107)
+    with pytest.raises(_load.NoTarget, match="not DPxTP4-EP8"):
+        _route(_mapping(8, moe_ep=4), sm=SM107)
+
+
+def test_hyb_sms_and_fused_reader():
+    assert engagement.HYB_SMS == (SM103, SM107)
+    assert engagement.sm107_fused_kernels({FUSED: "1"}) and not engagement.sm107_fused_kernels({})
+    assert not engagement.sm107_fused_kernels({FUSED: "maybe"})  # read as the built-in model reads it
 
 
 # ------------------------------------------------------------------------------------------- default off
@@ -135,7 +186,11 @@ def test_switch_values(value, on):
 
 # ------------------------------------------------------------------------------------------ refusals (on)
 @pytest.mark.parametrize(
-    "sm,why", [(SM107, "sm107 not in the hybrid target's GPUs (sm103)"), (SM90, "sm90 not in the hybrid")]
+    "sm,why",
+    [
+        (SM107, "sm107 without MUSESPARK_OPEN_SM107_FUSED_KERNELS=1"),
+        (SM90, "sm90 not in the hybrid target's GPUs (sm103, sm107)"),
+    ],
 )
 def test_opted_in_other_gpus_refused(env, sm, why):
     env(t=4, hyb=True)
@@ -308,6 +363,31 @@ def test_typo_in_the_opt_in_pair_still_fails_loudly(env, monkeypatch, name):
     _malformed(monkeypatch, {name: "maybe"})
     with pytest.raises(ValueError, match=name):
         _route(_mapping(8))
+
+
+# ------------------------------------------------------------------------------- review G6 (unknown names)
+def test_unknown_hybrid_names_are_listed():
+    names = switches.unknown_items(
+        {
+            "TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROW": "1",  # misspelled kill switch
+            "TRTLLM_MSO_ENABLE_HYBRID": "1",
+            "TRTLLM_MSO_DISABLE_HYB_WIDE_HOP": "1",  # known
+            "TRTLLM_MSO_ENABLE_HYB": "1",  # known
+            "TRTLLM_MSO_ENABLE_DEP": "1",  # another target's
+            "TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS": "maybe",  # known (malformed is check_items' business)
+        }
+    )
+    assert names == ("TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROW", "TRTLLM_MSO_ENABLE_HYBRID")
+    assert switches.unknown_items({}) == ()
+
+
+def test_unknown_names_never_change_the_route(env, monkeypatch):
+    env(t=4)
+    monkeypatch.setattr(switches, "_UNKNOWN", ("TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROW",))
+    with pytest.raises(_load.NoTarget) as raised:
+        _route(_mapping(8))
+    assert str(raised.value) == _BASE_TEXT.format(t=4, ws=8)
+    assert switches.unknown() == ("TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROW",)
 
 
 def test_check_items_clean_by_default(monkeypatch):

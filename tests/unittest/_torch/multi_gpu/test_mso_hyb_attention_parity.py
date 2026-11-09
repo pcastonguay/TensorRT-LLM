@@ -8,7 +8,7 @@ forced to 3 so both runs take the same steps), eager (no CUDA graphs, so the Pyt
 1. ``record``: the hybrid target (``TRTLLM_ADPTP_ATTN_TP=4``, ``TRTLLM_MSO_ENABLE_HYB=1``, MNNVL o_proj all-reduce,
    ``modeling_v2=require``) serves three phases: 1 request (8-row decode steps: ``post_attention_hop`` armed, the
    B2 guard passes on ``_group_join``, the 1..8-row ``dense_gemms`` tables, the single-sequence SWA paths),
-   2 requests (16 rows: the multi-request paths) and 10 requests (80 rows: ``decode_kv_splits``); with S1b
+   2 requests (16 rows: the multi-request paths) and 10 requests (80 rows: ``decode_kv_splits`` on sm103); with S1b
    (``multi_request_post_attention_hop`` in the plan) the 16- and 80-row decode steps arm the wide hop.
    ``mso_hyb_parity_hook`` records every decoder layer's inputs and its attention-side outputs.
 2. ``replay``: the TEP target at tep4 (no attention DP) with exactly the hybrid's plan (every lever knob ``on`` for the
@@ -22,7 +22,8 @@ every 8-row step in both runs and on none of the others, the wide hop (when the 
 9..1024-row decode step and on none of the others, and B2: all 62 hybrid attentions are grouped and carry
 ``_group_join`` (no TEP attention is grouped).
 
-Needs ``MSO_D0_MODEL`` and ``MSO_D0_DRAFTER`` (skipped otherwise) and 4 GPUs of sm103. Optional:
+Needs ``MSO_D0_MODEL`` and ``MSO_D0_DRAFTER`` (skipped otherwise) and 4 GPUs of sm103 or sm107 (on sm107 both runs
+set ``MUSESPARK_OPEN_SM107_FUSED_KERNELS=1``; the plan has no ``decode_kv_splits`` there). Optional:
 ``MSO_D0_WORK`` (record / replay directory; default a pytest tmp dir), ``MSO_D0_AUTOTUNER`` (one autotuner cache both
 runs read, so the attention GEMM tactics match), ``MSO_D0_TIMEOUT`` (s per run, default 3600).
 """
@@ -53,6 +54,11 @@ COMMON_ENV = {
     "TLLM_LOG_LEVEL": "INFO",
 }
 HYB_ENV = {"TRTLLM_ADPTP_ATTN_TP": "4", "TRTLLM_ADPTP_CHECK": "1", "TRTLLM_MSO_ENABLE_HYB": "1"}
+#: The GPUs the hybrid target serves (``engagement.HYB_SMS``; review V5: not sm103 only). On sm107 both runs set
+#: ``MUSESPARK_OPEN_SM107_FUSED_KERNELS=1`` (the (107, 4) composition's precondition, review V2), so the hybrid and
+#: the TEP tep4 replay run the same built-in kernels.
+SERVED_SMS = ((10, 3), (10, 7))
+SM107_ENV = {"MUSESPARK_OPEN_SM107_FUSED_KERNELS": "1"}
 
 
 def llm_kwargs(hyb: bool, model: str, drafter: str) -> dict:
@@ -125,6 +131,10 @@ def _run(role: str, work: Path, extra_env: dict, timeout: int) -> None:
         if k.startswith(("MUSESPARK_OPEN_LEVER_", "TRTLLM_ADPTP_", "TRTLLM_MSO_")):
             del env[k]
     env.update(COMMON_ENV)
+    import torch
+
+    if tuple(torch.cuda.get_device_capability()) == (10, 7):
+        env.update(SM107_ENV)
     env.update(extra_env)
     env.update({"MSO_D0_ROLE": role, "MSO_D0_DIR": str(d), "MSO_D0_REF": str(work / "record"),
                 "PYTHONPATH": os.pathsep.join([str(site)] + [p for p in [env.get("PYTHONPATH")] if p])})
@@ -147,8 +157,9 @@ def test_hybrid_attention_bitwise_equals_tep4(tmp_path):
         pytest.skip("MSO_D0_MODEL / MSO_D0_DRAFTER not set (needs the real checkpoint)")
     import torch
 
-    if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("needs 4 sm103 GPUs")
+    capability = tuple(torch.cuda.get_device_capability()) if torch.cuda.device_count() else None
+    if torch.cuda.device_count() < 4 or capability not in SERVED_SMS:
+        pytest.skip(f"needs 4 GPUs of {sorted(SERVED_SMS)}, have {torch.cuda.device_count()} of {capability}")
     work = Path(os.environ.get("MSO_D0_WORK") or tmp_path)
     timeout = int(os.environ.get("MSO_D0_TIMEOUT", "3600"))
 
