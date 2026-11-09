@@ -43,6 +43,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
 from ...sampling_params import SamplingParams
+from .. import adp_groups
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import (PositionalEmbeddingParams,
@@ -515,10 +516,12 @@ class Llama4DecoderLayer(DecoderLayer):
 
         self.moe_allreduce = MoEAllReduce(self.mapping)
 
+        # Under attention-DP groups (adp_groups) the heads are split over the group: keep the o_proj all-reduce.
         self.disable_attn_allreduce = (self.fusion_config.PRE_MOE_FUSION
                                        or self.fusion_config.PRE_MLP_FUSION
                                        or self.mapping.tp_size == 1
-                                       or self.enable_attention_dp)
+                                       or (self.enable_attention_dp and
+                                           not adp_groups.is_grouped(self.mapping)))
         self.disable_feed_forward_allreduce = (
             self.fusion_config.POST_MOE_FUSION
             or self.fusion_config.POST_MLP_FUSION or self.mapping.tp_size == 1
@@ -806,9 +809,11 @@ class LlamaDecoderLayer(DecoderLayer):
             self.pre_mlp_fusion_op = AllReduceFusionOp.RESIDUAL_RMS_NORM
             self.post_mlp_fusion_op = AllReduceFusionOp.RESIDUAL_RMS_NORM
 
+        # Under attention-DP groups (adp_groups) the heads are split over the group: keep the o_proj all-reduce.
         self.disable_attn_allreduce = (self.PRE_MLP_FUSION
                                        or self.mapping.tp_size == 1
-                                       or self.enable_attention_dp)
+                                       or (self.enable_attention_dp and
+                                           not adp_groups.is_grouped(self.mapping)))
         self.disable_mlp_allreduce = (self.POST_MLP_FUSION
                                       or self.mapping.tp_size == 1
                                       or self.enable_attention_dp)

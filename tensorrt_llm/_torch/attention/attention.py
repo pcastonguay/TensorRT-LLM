@@ -601,6 +601,15 @@ class Attention(nn.Module):
         # projection all-reduces over it (a plain TP mapping over the group's ranks).
         attn_group_tp = adp_groups.group_attn_tp(self.mapping)
         sub_mapping_adp = self.mapping.enable_attention_dp and attn_group_tp == 1
+        # Grouped: the heads are split over the group, so a layer that skips the output all-reduce (the stock
+        # "attention DP needs no reduce" shortcut) would return a partial sum. Refuse it at build time; forward()
+        # refuses the same shortcut passed as AllReduceParams(enable_allreduce=False).
+        self._adp_grouped = attn_group_tp > 1
+        if self._adp_grouped and not reduce_output:
+            raise ValueError(
+                f"{adp_groups.ENV}={attn_group_tp}: layer {layer_idx} builds attention with reduce_output=False, but "
+                f"under attention-DP groups the heads are split over the group and the output projection must "
+                f"all-reduce over it (fix the decoder layer's attention-DP reduce shortcut)")
         if self.mapping.enable_attention_dp:
             dp_size = tp_size // attn_group_tp
             tp_size = attn_group_tp
@@ -1219,6 +1228,12 @@ class Attention(nn.Module):
 
         if output_projection is not None:
             return output_projection(attn_output)
+
+        if (getattr(self, "_adp_grouped", False) and all_reduce_params is not None
+                and not all_reduce_params.enable_allreduce):
+            raise RuntimeError(
+                f"{adp_groups.ENV}: layer {self.layer_idx} disabled the attention output all-reduce, but under "
+                f"attention-DP groups the heads are split over the group (partial sums would be returned)")
 
         attn_output = _helix_cp_output_projection(self.o_proj, attn_output,
                                                   attn_metadata,

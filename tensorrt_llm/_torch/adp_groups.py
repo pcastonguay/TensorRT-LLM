@@ -253,6 +253,21 @@ def router_mismatch(router_cls_name: str) -> Optional[str]:
             f"attention-DP groups support {sorted(GROUP_SAFE_ROUTERS)} only")
 
 
+def unsupported_with_groups(*, kv_connector: bool = False, kv_transceiver: bool = False) -> Optional[str]:
+    """Why an executor with these features cannot run attention-DP groups yet, or None.
+
+    * a KV cache connector (the Mooncake store): only the store worker's page keys are group-aware; the scheduler
+      side (prefix lookups, load completions) runs per rank, so the ranks of a group could schedule differently;
+    * the disaggregated KV cache transceiver: it assumes one KV shard per attention-DP rank (H4 makes it group-aware).
+    """
+    reasons = []
+    if kv_connector:
+        reasons.append("a KV cache connector (e.g. the Mooncake store) is not group-aware yet")
+    if kv_transceiver:
+        reasons.append("the disaggregated KV cache transceiver is not group-aware yet (H4)")
+    return "; ".join(reasons) or None
+
+
 def check_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
     env = os.environ if environ is None else environ
     _, raw = _env_value(env, CHECK_ENV, LEGACY_CHECK_ENV)

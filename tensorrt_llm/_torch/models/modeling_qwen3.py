@@ -8,6 +8,7 @@ from transformers import Qwen3Config
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.mapping import Mapping
 
+from .. import adp_groups
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
 from ..attention.backends import AttentionMetadata
@@ -105,7 +106,10 @@ class Qwen3DecoderLayer(DecoderLayer):
         # works on different batch elements. However, with CP > 1, attention is split
         # across CP ranks for the SAME batch element, so reduction is still needed
         # within the CP group.
-        needs_tp_reduce = not self.enable_attention_dp and self.mapping.tp_size > 1
+        # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t): the heads are split over the t ranks of the
+        # group, so the output projection must all-reduce over the group. attn_tp_size is tp_size without ADP, 1
+        # under plain ADP and t when grouped, so this equals the stock expression unless grouped.
+        needs_tp_reduce = adp_groups.attn_tp_size(self.mapping) > 1
         needs_cp_reduce = mapping_with_cp is not None and mapping_with_cp.has_cp_helix(
         )
         self.self_attn = Qwen3Attention(
@@ -136,7 +140,8 @@ class Qwen3DecoderLayer(DecoderLayer):
         # without CP. With helix CP, attention ranks process the SAME batch
         # element, so all-reduce across CP ranks is still required.
         has_cp = mapping_with_cp is not None and mapping_with_cp.cp_size > 1
-        can_skip_attn_for_dp = self.enable_attention_dp and not has_cp
+        can_skip_attn_for_dp = (self.enable_attention_dp and not has_cp
+                                and not adp_groups.is_grouped(self.mapping))
         self.disable_attn_allreduce = (self.mapping.tp_size == 1
                                        or can_skip_attn_for_dp)
 

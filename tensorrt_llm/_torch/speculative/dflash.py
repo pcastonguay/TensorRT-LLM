@@ -26,6 +26,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from .. import adp_groups
 from ..attention.backends import AttentionMetadata
 from ..disaggregation.draft_kv import (
     FALLBACK_CTX_OVERFLOW,
@@ -756,6 +757,18 @@ class DFlashWorker(SpecWorkerBase):
         super().__init__(use_separate_draft_kv_cache)
         self.spec_config = spec_config
         self.mapping = mapping
+        # Attention-DP groups (adp_groups; None = stock): the plain-TP mapping over this rank's group, used to give
+        # every rank of a group the leader's drafts (_group_leader_copy).
+        self._adp_group_mapping = None
+        group_tp = adp_groups.group_attn_tp(mapping)
+        if group_tp > 1:
+            self._adp_group_mapping = Mapping(
+                world_size=mapping.world_size,
+                rank=mapping.rank,
+                gpus_per_node=mapping.gpus_per_node,
+                tp_size=group_tp,
+                pp_size=mapping.world_size // group_tp,
+            )
         self._resolved_mask_token_id = None
         self._resolved_block_size = None
         self._compute_block_size = None
@@ -2163,6 +2176,13 @@ class DFlashWorker(SpecWorkerBase):
         accepted_tokens, num_accepted_tokens = self.sample_and_accept_draft_tokens(
             logits, attn_metadata, spec_metadata
         )
+        if getattr(self, "_adp_group_mapping", None) is not None:
+            # Attention-DP groups: the replicated LM head is autotuned per rank, so a logit tie could accept
+            # differently on two ranks of a group; every rank takes the leader's result (in place: the
+            # tensors may alias persistent buffers).
+            lead_tokens, lead_counts = self._group_leader_copy(accepted_tokens, num_accepted_tokens)
+            accepted_tokens.copy_(lead_tokens)
+            num_accepted_tokens.copy_(lead_counts)
 
         # Opt-in acceptance recording (env-gated; eager-mode measurement
         # runs only). Skipped for CUDA-graph batches (capture/replay/warmup
@@ -2304,6 +2324,8 @@ class DFlashWorker(SpecWorkerBase):
                         batch_size,
                         num_contexts=num_contexts,
                     )
+                    # Attention-DP groups: every rank of a group verifies the leader's drafts.
+                    (gen_draft_tokens,) = self._group_leader_copy(gen_draft_tokens)
 
                 # Opt-in confidence-calibration recording (env-gated). The
                 # confidence values come from an optional provider on the
@@ -2372,6 +2394,24 @@ class DFlashWorker(SpecWorkerBase):
             "next_draft_tokens": next_draft_tokens,
             "next_new_tokens": next_new_tokens,
         }
+
+    def _group_leader_copy(self, *tensors: torch.Tensor) -> tuple:
+        """Under attention-DP groups (``adp_groups``, ``TRTLLM_ADPTP_ATTN_TP=t``), return the group leader's copy of
+        each tensor on every rank of the group; otherwise return the tensors unchanged (stock).
+
+        The ranks of a group run the drafter on the same rows, but its replicated GEMMs are autotuned per rank, so
+        the drafts can differ by a bit-level tie; the group must verify one set of drafts (the target's TP attention
+        and the MoE row slice assume identical rows on every rank). One NCCL all-gather over the group (a few KB:
+        ``[num_gens, K]`` int32 plus, for DFlash 2 rejection sampling, the proposal and its candidate ids), CUDA-graph
+        capturable; the leader's rows are the first ``n`` of the gather.
+        """
+        group_mapping = getattr(self, "_adp_group_mapping", None)
+        if group_mapping is None or not tensors:
+            return tensors
+        from ..distributed.ops import allgather
+
+        gathered = allgather([t.contiguous() for t in tensors], group_mapping, dim=0)
+        return tuple(g[: t.shape[0]] for g, t in zip(gathered, tensors))
 
     def _draft_block_width(self, draft_model) -> int:
         """Block slots the draft forward must compute for K draft tokens.
@@ -2462,6 +2502,8 @@ class DFlashWorker(SpecWorkerBase):
         tokens, proposal = draft_model.sample_candidate_path(
             candidate_ids, unary_logits, block_hidden_states, anchor_tokens.long(), sample_step
         )
+        # Attention-DP groups: the group verifies the leader's drafts against the leader's proposal.
+        tokens, proposal, candidate_ids = self._group_leader_copy(tokens, proposal, candidate_ids)
         if spec_metadata.draft_probs is not None:
             draft_probs = spec_metadata.draft_probs
             slots = spec_metadata.batch_slot_ids[gen]

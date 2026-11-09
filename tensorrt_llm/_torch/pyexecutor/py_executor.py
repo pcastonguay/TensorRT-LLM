@@ -562,6 +562,15 @@ class PyExecutor:
                              if self.enable_attention_dp else 0)
         self._adp_group_check = (self._adp_group_tp > 1
                                  and adp_groups.check_enabled())
+        if self._adp_group_tp > 1:
+            # Not group-aware yet: a KV connector (e.g. the Mooncake store: per-rank prefix lookups and load
+            # completions can make the ranks of a group schedule differently) and the disaggregated KV
+            # transceiver (assumes one KV shard per attention-DP rank). Refuse them before anything starts.
+            why = adp_groups.unsupported_with_groups(
+                kv_connector=kv_connector_manager is not None,
+                kv_transceiver=kv_cache_transceiver is not None)
+            if why is not None:
+                raise ValueError(f"{adp_groups.ENV}={self._adp_group_tp}: {why}")
         self.sampler = sampler
         # Opt-in in-graph sampling: let the engine sample inside its forward CUDA
         # graph. The sampler resolves each batch to a tier and stages the
