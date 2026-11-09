@@ -93,40 +93,73 @@ def test_arm_fin_and_scales_only_ep_bf16_layers():
     ]
 
 
-def test_arm_unpool_without_s1d_is_noop():
-    assert glue.arm_unpool(SimpleNamespace(layers=[])) == 0
+def _plan():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.kernels.dense_gemms import (  # noqa: E501
+        dispatcher as dense,
+    )
+
+    return dense.DenseGemmPlan({}, prefetch=False, enable_pdl=True)
 
 
-def test_arm_unpool_sets_plan_wide_table():
-    plan = SimpleNamespace(wide={})
-    site = SimpleNamespace(plan=plan, role="unpool", shape=glue.UNPOOL_SHAPE, layer_idx=0)
-    moes = [SimpleNamespace(_rows_dispatcher=SimpleNamespace(site=site)) for _ in range(3)]
+def _armable(moes):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb import (  # noqa: E501
+        moe as hyb_moe,
+    )
+
+    rows = hyb_moe.RowsUnpool.__new__(hyb_moe.RowsUnpool)
+    rows.workspace = SimpleNamespace(max_rows=1024)
+    rows.sites = tuple((m, SimpleNamespace(), 0) for m in moes)
+    rows.wide_plans = ()
+    return rows
+
+
+def test_arm_unpool_and_pool_tables_armed_per_s1d_forward():
+    """The split-K tables live in the plan's per-forward wide table: only an S1d-armed forward (captured, rows a
+    multiple of 4) runs them; an eager step (any slice width) keeps the built-in dispatch."""
+    plan = _plan()
+    unpool_site = SimpleNamespace(plan=plan, role="unpool", shape=glue.UNPOOL_SHAPE, layer_idx=0)
+    pool_site = SimpleNamespace(plan=plan, role="pool", shape=glue.POOL_SHAPE, layer_idx=0)
+    moes = [SimpleNamespace(_rows_dispatcher=SimpleNamespace(site=unpool_site)) for _ in range(3)]
     moes.append(SimpleNamespace(_rows_dispatcher=None))
-    model = SimpleNamespace(_hyb_rows_unpool=SimpleNamespace(sites=[(m, None, 0) for m in moes]))
+    rows = _armable(moes)
+    pooler = SimpleNamespace()
+    pooler.__dict__["_low_m_dispatcher"] = SimpleNamespace(site=pool_site)
+    layers = [SimpleNamespace(feed_forward=SimpleNamespace(pooler=pooler)) for _ in range(2)]
+    layers.append(SimpleNamespace(feed_forward=SimpleNamespace(pooler=SimpleNamespace())))
+    model = SimpleNamespace(layers=layers, _hyb_rows_unpool=rows)
     try:
-        armed = glue.arm_unpool(model)
+        assert glue.arm_unpool(model) == 3
+        assert glue.arm_pool(model) == 2
     except ImportError:
         pytest.skip("flashinfer split-K validation not importable here")
-    assert armed == 3
-    assert plan.wide["unpool"] == glue._table(glue.UNPOOL_WIDE_STEPS)
-    plan.wide["unpool"] = ("cublas",) * 24
-    with pytest.raises(ValueError, match="another unpool wide table"):
+    assert rows.wide_plans == (plan,) and plan.wide == {}
+    assert plan.wide_kernels == {
+        "unpool": glue._table(glue.UNPOOL_WIDE_STEPS),
+        "pool": glue._table(glue.POOL_WIDE_STEPS),
+    }
+    # Disarmed (eager / unserved rows): the built-in dispatch at 9..32 rows.
+    assert plan.kernel_for("unpool", 15) is None and plan.kernel_for("pool", 16) is None
+    for moe in moes:
+        moe._rows_armed = None
+    for _, join, _ in rows.sites:
+        join._rows_armed = None
+    with rows.armed(16):
+        assert plan.wide_armed
+        assert plan.kernel_for("unpool", 16) == "splitk:64,16,1,11"
+        assert plan.kernel_for("pool", 32) == "splitk:64,32,2,9"
+    assert not plan.wide_armed and plan.kernel_for("unpool", 16) is None
+    # Idempotent for the same table; another owner of the wide table is refused.
+    assert glue.arm_unpool(model) == 3 and rows.wide_plans == (plan,)
+    other = _plan()
+    other.set_wide_kernels({"qkv": ("cublas",) * 24})
+    unpool_site.plan = other
+    with pytest.raises(ValueError, match="another feature owns"):
         glue.arm_unpool(model)
 
 
-def test_arm_pool_sets_plan_wide_table():
-    plan = SimpleNamespace(wide={})
-    site = SimpleNamespace(plan=plan, role="pool", shape=glue.POOL_SHAPE, layer_idx=0)
-    pooler = SimpleNamespace()
-    pooler.__dict__["_low_m_dispatcher"] = SimpleNamespace(site=site)
-    layers = [SimpleNamespace(feed_forward=SimpleNamespace(pooler=pooler)) for _ in range(2)]
-    layers.append(SimpleNamespace(feed_forward=SimpleNamespace(pooler=SimpleNamespace())))
-    try:
-        armed = glue.arm_pool(SimpleNamespace(layers=layers))
-    except ImportError:
-        pytest.skip("flashinfer split-K validation not importable here")
-    assert armed == 2 and plan.wide["pool"] == glue._table(glue.POOL_WIDE_STEPS)
-    assert glue.arm_pool(SimpleNamespace(layers=layers[2:])) == 0
+def test_arm_pool_and_unpool_without_s1d_are_noops():
+    assert glue.arm_unpool(SimpleNamespace(layers=[])) == 0
+    assert glue.arm_pool(SimpleNamespace(layers=[])) == 0
 
 
 def test_scheduler_takes_the_bf16_twin_source():

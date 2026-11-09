@@ -150,6 +150,8 @@ class RowsUnpool:
     def __init__(self, workspace, sites: Sequence[Tuple[MuseSparkOpenHybRowsMoE, MuseSparkOpenHybRowsJoin, int]]):
         self.workspace = workspace
         self.sites = tuple(sites)
+        #: hyb-glue: dense_gemms plans whose wide table (9..32 rows) only the armed forwards arm (``glue``).
+        self.wide_plans = ()
         _rows.check_buffer_sequence([buffer for _, _, buffer in self.sites])
 
     def takes(self, rows: int) -> bool:
@@ -165,12 +167,16 @@ class RowsUnpool:
         for moe, join, buffer in self.sites:
             moe._rows_armed = (self.workspace, buffer)
             join._rows_armed = (self.workspace, buffer)
+        for plan in self.wide_plans:
+            plan.wide_armed = True
         try:
             yield
         finally:
             for moe, join, _ in self.sites:
                 moe._rows_armed = None
                 join._rows_armed = None
+            for plan in self.wide_plans:
+                plan.wide_armed = False
 
 
 def refusals(layers, view) -> list:

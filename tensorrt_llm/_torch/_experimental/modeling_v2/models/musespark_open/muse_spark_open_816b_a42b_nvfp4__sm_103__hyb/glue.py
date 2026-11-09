@@ -11,13 +11,18 @@ GB300 DP4TP4-EP16 S1 (profile, 2 users/GPU) runs three tiny kernels per MoE laye
 * ``HYB_GLUE_SCALES``: the scheduler's ``.to(bfloat16)`` of the routing weights the TRTLLM-Gen backend asks for
   (1 CTA, ~1.2 us/layer). The routing kernel stores the BF16 twin too (``_emit_bf16_scales``), the scheduler takes it.
   Same bits.
-* ``HYB_GLUE_POOL``: the 9..32-row replicated pool GEMM runs flashinfer's split-K 2 (``POOL_WIDE_STEPS``) instead of
-  the built-in low-M dispatch's cuBLAS split-K (~2 us/layer faster). Reduction order only.
+* ``HYB_GLUE_POOL`` (S1d only): the 9..32-row replicated pool GEMM runs flashinfer's split-K 2 (``POOL_WIDE_STEPS``)
+  instead of the built-in low-M dispatch's cuBLAS split-K (~2 us/layer faster). Reduction order only.
 * ``HYB_GLUE_UNPOOL`` (S1d only): the unpool GEMM of the 9..32-row slice is cuBLAS, which may not store into the
   multicast slot, so S1d copies its product there (``publish_copy``, an int16 ``| 0``, ~1.6 us/layer). Here the
-  9..32-row unpool runs flashinfer's split-K (``UNPOOL_WIDE_STEPS``) through the plan's ``wide`` table, which the
-  S1d producer policy lets store straight into the slot. Reduction order only (FP32 split-K vs cuBLAS); the TEP
-  target makes the same choice for its sharded unpool at these rows.
+  9..32-row unpool runs flashinfer's split-K (``UNPOOL_WIDE_STEPS``) through the plan's per-forward wide table,
+  which the S1d producer policy lets store straight into the slot. Reduction order only (FP32 split-K vs cuBLAS);
+  the TEP target makes the same choice for its sharded unpool at these rows.
+
+Both split-K tables are armed only on the forwards S1d arms (``RowsUnpool.armed``: captured decode steps, rows a
+multiple of 4). An eager step -- a context or mixed step, whose row slice can be any width -- keeps S1's built-in
+dispatch (first serve: an eager mixed step with a 15-row slice died in a CUDA launch failure with the
+tables on every call).
 
 Opt-in: ``TRTLLM_MSO_ENABLE_HYB_GLUE=1``; each piece's ``TRTLLM_MSO_DISABLE_HYB_GLUE_<FIN|SCALES|UNPOOL|POOL>=1``
 turns it off. Off: nothing here runs and every layer is exactly the S1 one.
@@ -156,18 +161,41 @@ def arm_unpool(text_model, steps: Tuple[Tuple[int, str], ...] = UNPOOL_WIDE_STEP
             )
         plans[id(site.plan)] = site.plan
         armed += 1
-    for plan in plans.values():
-        held = plan.wide.get("unpool")
-        if held is not None and tuple(held) != table:
-            raise ValueError(f"{TAG}: the dense_gemms plan already has another unpool wide table")
-        plan.wide["unpool"] = table
+    _install_wide(rows_unpool, plans.values(), "unpool", table)
     return armed
+
+
+def _install_wide(rows_unpool, plans, role: str, table: Tuple[str, ...]) -> None:
+    """Give ``plans`` the ``role`` table as a per-forward wide table (``DenseGemmPlan.set_wide_kernels``) that only
+    the S1d-armed forwards arm (``RowsUnpool.wide_plans``): captured decode steps whose rows have a slot layout (a
+    multiple of 4, so 16 / 32 rows per rank at 2 / 4 users per GPU). Eager steps -- context / mixed steps, whose
+    slice can be any width -- keep the built-in dispatch, as in S1.
+
+    Raises:
+        ValueError: if a plan already carries another table for ``role``, or another feature arms its wide table.
+    """
+    held_plans = list(getattr(rows_unpool, "wide_plans", ()))
+    for plan in plans:
+        if plan.wide.get(role) is not None:
+            raise ValueError(f"{TAG}: the dense_gemms plan already has a construction-time {role} wide table")
+        held = plan.wide_kernels.get(role)
+        if held is not None and tuple(held) != table:
+            raise ValueError(f"{TAG}: the dense_gemms plan already has another {role} wide table")
+        if plan.wide_kernels and not any(p is plan for p in held_plans):
+            raise ValueError(
+                f"{TAG}: another feature owns the dense_gemms plan's wide table ({sorted(plan.wide_kernels)})"
+            )
+        plan.set_wide_kernels({**plan.wide_kernels, role: table})
+        if not any(p is plan for p in held_plans):
+            held_plans.append(plan)
+    rows_unpool.wide_plans = tuple(held_plans)
 
 
 def arm_pool(text_model, steps: Tuple[Tuple[int, str], ...] = POOL_WIDE_STEPS) -> int:
     """``HYB_GLUE_POOL``: the 9..32-row pool of every MoE layer whose pooler dense_gemms re-classed runs ``steps``.
 
-    Returns the count of layers whose pooler dispatcher has the replicated pool shape (their plan carries the table).
+    Returns the count of layers whose pooler dispatcher has the replicated pool shape (their plan carries the table);
+    0 without S1d (the table is armed only on S1d's captured decode forwards).
 
     Raises:
         ValueError: as ``arm_unpool``.
@@ -177,6 +205,9 @@ def arm_pool(text_model, steps: Tuple[Tuple[int, str], ...] = POOL_WIDE_STEPS) -
         kernel_error,
     )
 
+    rows_unpool = getattr(text_model, "_hyb_rows_unpool", None)
+    if rows_unpool is None:
+        return 0
     table = _table(steps)
     plans, armed = {}, 0
     for layer in text_model.layers:
@@ -193,11 +224,7 @@ def arm_pool(text_model, steps: Tuple[Tuple[int, str], ...] = POOL_WIDE_STEPS) -
         why = kernel_error(kernel, MAX_ROWS + 1 + index, *POOL_SHAPE)
         if why is not None:
             raise ValueError(f"{TAG}: pool kernel {kernel} cannot serve {MAX_ROWS + 1 + index} rows: {why}")
-    for plan in plans.values():
-        held = plan.wide.get("pool")
-        if held is not None and tuple(held) != table:
-            raise ValueError(f"{TAG}: the dense_gemms plan already has another pool wide table")
-        plan.wide["pool"] = table
+    _install_wide(rows_unpool, plans.values(), "pool", table)
     return armed
 
 
