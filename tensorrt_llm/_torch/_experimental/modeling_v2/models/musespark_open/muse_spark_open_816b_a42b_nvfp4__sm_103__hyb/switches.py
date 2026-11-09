@@ -92,8 +92,31 @@ def scan(
     return frozenset(enabled), frozenset(disabled), malformed
 
 
-# The item ids switched on / off in this process, and the malformed variables, read once at import.
+def unknown_items(environ: Mapping[str, str]) -> Tuple[str, ...]:
+    """Review G6: the ``TRTLLM_MSO_{ENABLE,DISABLE}_HYB*`` variables of ``environ`` that name no item (``ITEMS``).
+
+    ``scan`` reads exact item names only, so a misspelled kill switch (``TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROW=1``) would
+    be ignored and its lever stay on; the shell warns about each of these once it is built. Never raises.
+    """
+    return tuple(
+        sorted(
+            name
+            for name in environ
+            for prefix in (ENABLE_PREFIX, DISABLE_PREFIX)
+            if name.startswith(prefix + HYB) and name[len(prefix) :] not in ITEMS
+        )
+    )
+
+
+# The item ids switched on / off in this process, the malformed variables and the unknown hybrid names, read once at
+# import.
 _ENABLED, _DISABLED, _MALFORMED = scan(os.environ)
+_UNKNOWN = unknown_items(os.environ)
+
+
+def unknown() -> Tuple[str, ...]:
+    """The unknown ``TRTLLM_MSO_{ENABLE,DISABLE}_HYB*`` names of this process (``unknown_items``, read at import)."""
+    return _UNKNOWN
 
 
 def _check(item_id: str) -> None:

@@ -4,7 +4,8 @@
 
 The hybrid target composes the TEP target's (sm, 4) composition (``TARGET_PATHS``) on the group view, intersected
 with ``HYB_S0_LEVERS`` plus the S1 TEP levers it serves (``HYB_S1_LEVERS``; each has its own kill switch, so the
-caller passes the ones switched on) and closed under ``depends_on``: a lever of the allowlist whose dependency is not
+caller passes the ones switched on), cut to the GPU's own allowlist (``HYB_LEVERS_BY_SM``: sm107 is pinned to the
+levers validated on GB300, review V1) and closed under ``depends_on``: a lever of the allowlist whose dependency is not
 in it is left out too (``served``). Everything else is refused, for the reason ``REFUSED`` names. A lever knob
 (``MUSESPARK_OPEN_LEVER_<NAME>``) naming a lever outside the served set is an error under ``modeling_v2=require`` and
 dropped with a warning under ``auto`` (``filter_snapshot``); ``compose`` then sees only knobs of served levers.
@@ -14,7 +15,7 @@ Pure Python: the TEP registry (``depends_on``) and compositions are passed in.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 #: The S0 allowlist, by row of the H3 design (section 3.3).
 HYB_S0_ROWS: Mapping[str, Tuple[str, ...]] = {
@@ -53,6 +54,54 @@ HYB_S1_ROWS: Mapping[str, Tuple[str, ...]] = {
 HYB_S1_LEVERS: FrozenSet[str] = frozenset(name for names in HYB_S1_ROWS.values() for name in names)
 #: Every lever the hybrid can serve (S0 and S1 switched on).
 HYB_LEVERS: FrozenSet[str] = HYB_S0_LEVERS | HYB_S1_LEVERS
+
+#: The levers the hybrid has run under groups on GB300 (H3 S0 + S1: D0 parity 3906/3906, GSM8K-long PASS,
+#: DP2/DP4 serve rounds): the (103, 4) composition cut to ``HYB_LEVERS`` -- exactly these 13 (the compose test pins
+#: this). The sm107 port (review V1) serves no other lever on a GPU whose allowlist is this set.
+GB300_VALIDATED_LEVERS: FrozenSet[str] = frozenset(
+    {
+        "preattn_prep",
+        "context_prep",
+        "swa_paged_decode",
+        "swa_block",
+        "full_attention_split_kv",
+        "full_attention_prep_fold",
+        "multi_request_split_kv",
+        "decode_kv_splits",
+        "full_attention_prep_append",
+        "multi_request_prep_append",
+        "dense_gemms",
+        "post_attention_hop",
+        "multi_request_post_attention_hop",
+    }
+)
+#: The allowlist per SM number (review V1). sm103 keeps the full S0 + S1 allowlist (its (103, 4) composition cuts it
+#: to ``GB300_VALIDATED_LEVERS`` anyway). sm107 is pinned to the levers that ran on GB300: the (107, 4) composition
+#: would otherwise also admit wide_swa_block, wide_full_attention, wide_dense_gemms, wide_post_attention_hop,
+#: attention_output_into_hop, wide_oproj_publish, packed_prep_append and mixed_step_gen_rows, none of which has run
+#: under groups (wide_dense_gemms is measured for the sharded projections only; the hybrid's pool / unpool weights
+#: are replicated). Each joins later, one at a time, with its own A/B and gate. ``decode_kv_splits`` is not in the
+#: (107, 4) composition, so the sm107 plan has 12 levers.
+HYB_LEVERS_BY_SM: Mapping[int, FrozenSet[str]] = {
+    103: HYB_LEVERS,
+    107: GB300_VALIDATED_LEVERS,
+}
+#: Why an allowlisted lever is left out on an SM whose allowlist excludes it.
+NOT_VALIDATED_ON_SM = "not run under groups yet on sm{sm} (VR port V1: pinned to the levers validated on GB300)"
+
+
+def allowlist(sm: Optional[int]) -> FrozenSet[str]:
+    """The hybrid allowlist (S0 + S1) on SM number ``sm``; None means every SM's (``HYB_LEVERS``).
+
+    Raises:
+        ValueError: for an SM with no allowlist.
+    """
+    if sm is None:
+        return HYB_LEVERS
+    if int(sm) not in HYB_LEVERS_BY_SM:
+        raise ValueError(f"no hybrid lever allowlist for sm{sm} (have: {sorted(HYB_LEVERS_BY_SM)})")
+    return HYB_LEVERS_BY_SM[int(sm)]
+
 
 #: Why an S1 lever is left out when its kill switch is set.
 S1_SWITCHED_OFF: Mapping[str, str] = {
@@ -173,9 +222,11 @@ def served(
     depends_on: Mapping[str, Sequence[str]],
     mnnvl_o_proj: bool = True,
     s1: Iterable[str] = HYB_S1_LEVERS,
+    sm: Optional[int] = None,
 ) -> FrozenSet[str]:
     """The levers of a TEP composition ``base`` the hybrid serves: in ``HYB_S0_LEVERS`` or the switched-on S1
-    levers ``s1`` (a subset of ``HYB_S1_LEVERS``), every dependency served too.
+    levers ``s1`` (a subset of ``HYB_S1_LEVERS``), in the allowlist of SM number ``sm`` (``allowlist``; None: no
+    per-SM cut), every dependency served too.
 
     Without the MNNVL o_proj all-reduce (``mnnvl_o_proj`` False) the post-attention hop and its dependents are left
     out instead of failing its precondition (H3 design 3.6).
@@ -183,7 +234,7 @@ def served(
     s1 = frozenset(s1)
     if not s1 <= HYB_S1_LEVERS:
         raise ValueError(f"not S1 levers: {sorted(s1 - HYB_S1_LEVERS)}")
-    allowed = frozenset(base) & (HYB_S0_LEVERS | s1)
+    allowed = frozenset(base) & (HYB_S0_LEVERS | s1) & allowlist(sm)
     if not mnnvl_o_proj:
         allowed -= dependents_of(HOP_LEVERS, depends_on)
     return frozenset(name for name in allowed if _closure((name,), depends_on) <= allowed)
@@ -194,17 +245,21 @@ def left_out(
     depends_on: Mapping[str, Sequence[str]],
     mnnvl_o_proj: bool = True,
     s1: Iterable[str] = HYB_S1_LEVERS,
+    sm: Optional[int] = None,
 ) -> Dict[str, str]:
-    """Every lever of ``base`` the hybrid does not serve, and why."""
+    """Every lever of ``base`` the hybrid does not serve on SM number ``sm``, and why."""
     s1 = frozenset(s1)
-    kept = served(base, depends_on, mnnvl_o_proj, s1)
-    allowed = HYB_S0_LEVERS | s1
+    kept = served(base, depends_on, mnnvl_o_proj, s1, sm)
+    on_sm = allowlist(sm)
+    allowed = (HYB_S0_LEVERS | s1) & on_sm
     out: Dict[str, str] = {}
     for name in sorted(frozenset(base) - kept):
         if name in REFUSED:
             out[name] = REFUSED[name]
         elif name in HYB_S1_LEVERS and name not in s1:
             out[name] = S1_SWITCHED_OFF[name]
+        elif name in HYB_LEVERS and name not in on_sm:
+            out[name] = NOT_VALIDATED_ON_SM.format(sm=sm)
         elif name in allowed and not mnnvl_o_proj and name in dependents_of(HOP_LEVERS, depends_on):
             out[name] = "no MNNVL o_proj all-reduce (MUSESPARK_OPEN_ALLREDUCE=MNNVL): the hop is dropped"
         elif name in allowed:
@@ -223,7 +278,8 @@ def compositions(
     mnnvl_o_proj: bool = True,
     s1: Iterable[str] = HYB_S1_LEVERS,
 ) -> Dict[Tuple[int, int], object]:
-    """The hybrid's compositions: each TEP ``(sm, 4)`` composition of ``sms``, on ``served`` levers.
+    """The hybrid's compositions: each TEP ``(sm, 4)`` composition of ``sms``, on ``served`` levers (the SM's own
+    allowlist, ``HYB_LEVERS_BY_SM``).
 
     ``make(served=, topology=, preconditions=)`` builds one (``dispatch.TargetPaths``); the topology and the
     composition preconditions are the TEP composition's.
@@ -234,7 +290,7 @@ def compositions(
         if base is None:
             continue
         out[(sm, 4)] = make(
-            served=served(base.served, depends_on, mnnvl_o_proj, s1),
+            served=served(base.served, depends_on, mnnvl_o_proj, s1, sm),
             topology=base.topology,
             preconditions=tuple(base.preconditions),
         )
@@ -248,6 +304,7 @@ def filter_snapshot(
     prefix: str,
     sep: str,
     require: bool,
+    sm: Optional[int] = None,
 ) -> Tuple[Dict[str, str], List[str]]:
     """``snapshot`` without the lever knobs that name a lever outside ``kept``; and what was dropped.
 
@@ -269,6 +326,7 @@ def filter_snapshot(
                 why = (
                     REFUSED.get(lever)
                     or S1_SWITCHED_OFF.get(lever)
+                    or (NOT_VALIDATED_ON_SM.format(sm=sm) if sm is not None and lever in HYB_LEVERS else None)
                     or "not served by the hybrid target's composition"
                 )
                 dropped.append(f"{name}={value} ({why})")

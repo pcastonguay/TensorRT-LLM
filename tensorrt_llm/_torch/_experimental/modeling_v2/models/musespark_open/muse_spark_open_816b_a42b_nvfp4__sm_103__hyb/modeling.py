@@ -43,7 +43,12 @@ S1 (each piece default on inside this target, each with its own kill switch):
   install stage (``_agree_stage``): a refusal in one group raises on every rank instead of leaving the other groups
   waiting in a world-wide collective.
 * Review F6: the target's switches never raise for a deployment that leaves the target off; once it is built, a
-  malformed hybrid switch raises (``switches.check_items``).
+  malformed hybrid switch raises (``switches.check_items``); review G6: an unknown ``TRTLLM_MSO_*_HYB*`` name is
+  logged as ignored.
+
+sm_107 port: routed on sm107 with ``MUSESPARK_OPEN_SM107_FUSED_KERNELS=1`` (the (107, 4) composition's
+precondition; ``engagement.refusal``), on the (107, 4) TEP composition cut to the levers validated on GB300
+(``levers.HYB_LEVERS_BY_SM``, review V1): no wide / direct-publish lever until each is validated under groups.
 """
 
 from __future__ import annotations
@@ -319,6 +324,18 @@ class DecodeTarget(_tep.DecodeTarget):
         if lazy:
             raise ValueError(f"{TAG} levers with a lazy collective transport build are armed (B3): {lazy}")
         self.rows_unpool = getattr(core, "_hyb_rows_unpool", None)
+        #: Review G9: the captured row counts already logged (one ``S1d armed`` / ``S1d not armed`` line each).
+        self._rows_logged = set()
+
+    def _log_rows(self, rows: int, armed: bool) -> None:
+        """Once per captured row count: whether S1d armed (the report checks every captured size has a line)."""
+        if rows in self._rows_logged:
+            return
+        self._rows_logged.add(rows)
+        if armed:
+            logger.info(f"{TAG} S1d armed: captured decode step of {rows} rows on the row-slice transport")
+        else:
+            logger.info(f"{TAG} S1d not armed: captured decode step of {rows} rows has no slot layout")
 
     def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None, **kwargs):
         rows_unpool = self.rows_unpool
@@ -326,8 +343,11 @@ class DecodeTarget(_tep.DecodeTarget):
             source = input_ids if input_ids is not None else inputs_embeds
             rows = int(source.shape[0]) if source is not None else 0
             if rows_unpool.takes(rows):
+                self._log_rows(rows, True)
                 with rows_unpool.armed(rows):
                     return super().forward(attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs)
+            if torch.cuda.is_current_stream_capturing():
+                self._log_rows(rows, False)
         return super().forward(attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs)
 
 
@@ -349,6 +369,12 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         mode = resolved_mode(type(self))
         # Review F6: once the target is built, a malformed hybrid switch fails loudly (on every rank alike).
         _switches.check_items()
+        # Review G6: a misspelled hybrid switch is not read; say so (it may be a kill switch meant to turn a lever off).
+        for name in _switches.unknown():
+            logger.warning(
+                f"{TAG} {name} names no hybrid switch and is ignored (known: "
+                f"{', '.join(sorted(_switches.ITEMS))}, as TRTLLM_MSO_ENABLE_<id> / TRTLLM_MSO_DISABLE_<id>)"
+            )
         capability = device_compute_capability()
         world = model_config.mapping
         group = _group_view.hyb_plan(world)
@@ -404,6 +430,7 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
                 _tep_levers.PREFIX,
                 _tep_levers.SEP,
                 require=mode is ModelingV2Mode.REQUIRE,
+                sm=key[0],
             )
             for note in dropped:
                 logger.warning(f"{TAG} lever knob dropped (auto): {note}")
@@ -422,7 +449,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
             )
         except ValueError as exc:
             return _dispatch.NO_PATHS, str(exc)
-        unexpected = sorted(set(plan.paths) - (_levers.HYB_S0_LEVERS | s1_levers()))
+        on_sm = _levers.HYB_LEVERS_BY_SM.get(_dispatch.sm_of(capability), frozenset())
+        allowed = (_levers.HYB_S0_LEVERS | s1_levers()) & on_sm
+        unexpected = sorted(set(plan.paths) - allowed)
         if unexpected:
             return _dispatch.NO_PATHS, f"the plan carries levers the hybrid does not serve: {unexpected}"
         return plan, None

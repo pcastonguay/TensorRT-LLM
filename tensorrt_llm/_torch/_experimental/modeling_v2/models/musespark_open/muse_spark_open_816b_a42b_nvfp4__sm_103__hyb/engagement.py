@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
@@ -18,9 +19,21 @@ from typing import Any, Mapping, Optional, Tuple
 from . import group_view as _group_view
 from . import switches as _switches
 
-#: The GPU architectures the target is routed on. sm_103 (GB300) in S0; (10, 7) joins at the sm107 retarget, after the
-#: (107, 4) TEP composition is checked under the group view.
-HYB_SMS: Tuple[Tuple[int, int], ...] = ((10, 3),)
+#: The GPU architectures the target is routed on: sm_103 (GB300) since S0, sm_107 since the sm107 port, where the
+#: plan is pinned to the levers validated on GB300 (``levers.HYB_LEVERS_BY_SM``, review V1).
+HYB_SMS: Tuple[Tuple[int, int], ...] = ((10, 3), (10, 7))
+#: The built-in switch the (107, 4) TEP composition requires on sm_107 (its ``SM107_FUSED_KERNELS`` precondition; the
+#: built-in model reads it in ``_sm107_fused_kernels_enabled``). Review V2: it changes the built-in model's own
+#: arithmetic on sm_107 (the cluster residual boundary of <= 32-row joins), so a generic-hybrid baseline compared with
+#: this target must set it too.
+SM107_FUSED_KERNELS = "MUSESPARK_OPEN_SM107_FUSED_KERNELS"
+_SM107_FUSED_ON = frozenset(("1", "true", "yes", "on"))
+
+
+def sm107_fused_kernels(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``MUSESPARK_OPEN_SM107_FUSED_KERNELS`` is on, read as the built-in model reads it (default off)."""
+    environ = os.environ if environ is None else environ
+    return environ.get(SM107_FUSED_KERNELS, "0").strip().lower() in _SM107_FUSED_ON
 #: Ranks per attention group, and the group counts served.
 ATTN_TP = _group_view.ATTN_TP
 HYB_GROUPS = _group_view.GROUPS
@@ -78,9 +91,9 @@ def refusal(
 ) -> Optional[str]:
     """None when the hybrid target serves this grouped deployment, else the first failing precondition, as a fact.
 
-    In order: the opt-in switch, the GPU, the checkpoint shape, the group size, the group count, the parallel layout
-    (world == tp == moe_ep == 4G, moe_tp == pp == cp == 1, attention DP on). Raises (ValueError) on a malformed
-    ``TRTLLM_ADPTP_ATTN_TP``, as the built-in path does.
+    In order: the opt-in switch, the GPU (on sm_107 with ``MUSESPARK_OPEN_SM107_FUSED_KERNELS`` on), the checkpoint
+    shape, the group size, the group count, the parallel layout (world == tp == moe_ep == 4G, moe_tp == pp == cp ==
+    1, attention DP on). Raises (ValueError) on a malformed ``TRTLLM_ADPTP_ATTN_TP``, as the built-in path does.
     """
     t = adp_group_tp(m, environ)
     if not opted_in():
@@ -89,6 +102,11 @@ def refusal(
     if cap not in HYB_SMS:
         served = ", ".join(f"sm{10 * a + b}" for a, b in HYB_SMS)
         return f"sm{'?' if cap is None else 10 * cap[0] + cap[1]} not in the hybrid target's GPUs ({served})"
+    if cap == (10, 7) and not sm107_fused_kernels(environ):
+        return (
+            f"sm107 without {SM107_FUSED_KERNELS}=1 (the (107, 4) composition's precondition; set it on a generic "
+            "baseline too)"
+        )
     if not shape_matches:
         return "not Muse-Spark-Open-816B-A42B"
     if t != ATTN_TP:
