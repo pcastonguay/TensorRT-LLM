@@ -239,3 +239,77 @@ def test_group_arithmetic_torch_free():
     assert "spans 2 nodes" in group_view.plan_mismatch(plan, gpus_per_node=2)
     assert "8 groups" in group_view.plan_mismatch(group_view.hyb_plan(_mapping(32, rank=0)))
     assert "TP4 groups" in group_view.plan_mismatch(group_view.hyb_plan(_mapping(8), attn_tp=2))
+
+
+# ------------------------------------------------------------------------------- review F6 (switch scope)
+def _malformed(monkeypatch, environ):
+    """Read ``environ`` as the switches module does at import (``scan``) and install the result."""
+    enabled, disabled, malformed = switches.scan(environ)
+    monkeypatch.setattr(switches, "_ENABLED", enabled)
+    monkeypatch.setattr(switches, "_DISABLED", disabled)
+    monkeypatch.setattr(switches, "_MALFORMED", malformed)
+    return malformed
+
+
+def test_scan_reads_only_the_hybrid_items_and_never_raises():
+    enabled, disabled, malformed = switches.scan(
+        {
+            "TRTLLM_MSO_ENABLE_HYB": "1",
+            "TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS": "yes",
+            "TRTLLM_MSO_ENABLE_DEP": "maybe",  # another target's switch: not this module's
+            "TRTLLM_MSO_DISABLE_DEP_PINS": "2",
+            "TRTLLM_MSO_DISABLE_HYB_ROUTER_OVERLAP": "tru",
+            "TRTLLM_MSO_ENABLE_HYBRID": "1",  # not an item id
+        }
+    )
+    assert enabled == {"HYB"} and disabled == {"HYB_UNPOOL_ROWS"}
+    assert set(malformed) == {"TRTLLM_MSO_DISABLE_HYB_ROUTER_OVERLAP"}
+    assert "expected 1 / true" in malformed["TRTLLM_MSO_DISABLE_HYB_ROUTER_OVERLAP"]
+
+
+def test_items_are_the_read_ids():
+    assert switches.ITEMS == {"HYB", "HYB_ROUTER_OVERLAP", "HYB_WIDE_HOP", "HYB_UNPOOL_ROWS"}
+    assert not hasattr(switches, "HYB_PAD_MASK")  # the dead switch is gone
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"TRTLLM_MSO_ENABLE_DEP": "maybe"},
+        {"TRTLLM_MSO_DISABLE_DEP": "2"},
+        {"TRTLLM_MSO_DISABLE_HYB_ROUTER_OVERLAP": "tru"},
+        {"TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS": "x", "TRTLLM_MSO_ENABLE_HYB_WIDE_HOP": "?"},
+    ],
+)
+def test_malformed_switches_never_break_a_grouped_route_when_the_hybrid_is_off(env, monkeypatch, bad):
+    """F6: the default-off route keeps the exact built-in refusal whatever other TRTLLM_MSO_* variable is malformed."""
+    env(t=4)
+    _malformed(monkeypatch, bad)
+    with pytest.raises(_load.NoTarget) as raised:
+        _route(_mapping(8))
+    assert str(raised.value) == _BASE_TEXT.format(t=4, ws=8)
+
+
+def test_malformed_item_switch_does_not_change_the_opted_in_route(env, monkeypatch):
+    """Routing reads the opt-in pair only; a malformed item switch raises when the target is built (check_items)."""
+    env(t=4)
+    _malformed(monkeypatch, {"TRTLLM_MSO_ENABLE_HYB": "1", "TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS": "maybe"})
+    assert _route(_mapping(8)).__name__ == _load.HYB_CLASS
+    with pytest.raises(ValueError, match="TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS"):
+        switches.check_items()
+    with pytest.raises(ValueError, match="TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS"):
+        switches.disabled(switches.HYB_UNPOOL_ROWS)
+    assert switches.disabled(switches.HYB_WIDE_HOP) is False
+
+
+@pytest.mark.parametrize("name", ["TRTLLM_MSO_ENABLE_HYB", "TRTLLM_MSO_DISABLE_HYB"])
+def test_typo_in_the_opt_in_pair_still_fails_loudly(env, monkeypatch, name):
+    env(t=4)
+    _malformed(monkeypatch, {name: "maybe"})
+    with pytest.raises(ValueError, match=name):
+        _route(_mapping(8))
+
+
+def test_check_items_clean_by_default(monkeypatch):
+    _malformed(monkeypatch, {"TRTLLM_MSO_ENABLE_DEP": "maybe"})
+    switches.check_items()

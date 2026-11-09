@@ -20,6 +20,9 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb import (  # noqa: E501
     modeling as hyb,
 )
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__hyb import (  # noqa: E501
+    switches as hyb_switches,
+)
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep import (  # noqa: E501
     dispatch,
 )
@@ -98,35 +101,63 @@ def composable(monkeypatch):
     return SimpleNamespace(mapping=adp_mapping(8, 5), spec_config=None, quant_config=None)
 
 
+#: S1 adds the multi-request post-attention hop (S1b, row 11), on by default inside the target.
+S1_SM103 = frozenset({"multi_request_post_attention_hop"})
+SERVED_SM103 = S0_SM103 | S1_SM103
+
+
 # ------------------------------------------------------------------------------------------- the lever set
 def test_s0_served_set_on_sm103():
     base = TARGET_PATHS[(103, 4)].served
-    assert hyb_levers.served(base, dispatch.DEPENDS_ON) == S0_SM103
-    assert hyb.hyb_compositions()[(103, 4)].served == S0_SM103
+    assert hyb_levers.served(base, dispatch.DEPENDS_ON, s1=()) == S0_SM103
+    assert hyb.hyb_compositions(s1=())[(103, 4)].served == S0_SM103
     assert set(hyb.hyb_compositions()) == {(103, 4)}
 
 
+def test_s1_served_set_on_sm103_by_default(monkeypatch):
+    monkeypatch.setattr(hyb_switches, "_DISABLED", frozenset())
+    base = TARGET_PATHS[(103, 4)].served
+    assert hyb_levers.served(base, dispatch.DEPENDS_ON) == SERVED_SM103
+    assert hyb.s1_levers() == S1_SM103
+    assert hyb.hyb_compositions()[(103, 4)].served == SERVED_SM103
+
+
+def test_s1b_kill_switch_drops_the_multi_request_hop(monkeypatch):
+    monkeypatch.setattr(hyb_switches, "_DISABLED", frozenset({hyb_switches.HYB_WIDE_HOP}))
+    assert hyb.s1_levers() == frozenset()
+    assert hyb.hyb_compositions()[(103, 4)].served == S0_SM103
+    why = hyb_levers.left_out(TARGET_PATHS[(103, 4)].served, dispatch.DEPENDS_ON, s1=hyb.s1_levers())
+    assert "TRTLLM_MSO_DISABLE_HYB_WIDE_HOP" in why["multi_request_post_attention_hop"]
+
+
+def test_s1_levers_must_be_s1():
+    with pytest.raises(ValueError, match="not S1 levers"):
+        hyb_levers.served(TARGET_PATHS[(103, 4)].served, dispatch.DEPENDS_ON, s1={"draft_head"})
+
+
 def test_without_mnnvl_o_proj_the_hop_is_dropped():
-    served = hyb.hyb_compositions(mnnvl_o_proj=False)[(103, 4)].served
+    served = hyb.hyb_compositions(mnnvl_o_proj=False, s1=S1_SM103)[(103, 4)].served
+    # The multi-request hop builds on the 8-row hop: it is dropped with it.
     assert served == S0_SM103 - {"post_attention_hop"}
     why = hyb_levers.left_out(TARGET_PATHS[(103, 4)].served, dispatch.DEPENDS_ON, mnnvl_o_proj=False)
-    assert "MNNVL" in why["post_attention_hop"]
+    assert "MNNVL" in why["post_attention_hop"] and "MNNVL" in why["multi_request_post_attention_hop"]
 
 
 def test_served_is_closed_and_inside_the_allowlist():
     for key in ((103, 4), (107, 4)):
         served = hyb_levers.served(TARGET_PATHS[key].served, dispatch.DEPENDS_ON)
-        assert served <= hyb_levers.HYB_S0_LEVERS
+        assert served <= hyb_levers.HYB_LEVERS
         assert dispatch.closure(served) == served
-        assert not served & hyb_levers.LAZY_COLLECTIVE_LEVERS
+        # B3: the only lazily-building lever served is the one the hybrid builds at load.
+        assert served & hyb_levers.LAZY_COLLECTIVE_LEVERS <= hyb_levers.BUILT_AT_LOAD
         assert not served & frozenset(hyb_levers.REFUSED)
 
 
 def test_every_lever_left_out_has_a_reason():
     base = TARGET_PATHS[(103, 4)].served
     out = hyb_levers.left_out(base, dispatch.DEPENDS_ON)
-    assert set(out) == set(base) - S0_SM103
-    assert "B3" in out["multi_request_post_attention_hop"]
+    assert set(out) == set(base) - SERVED_SM103
+    assert "multi_request_post_attention_hop" not in out
     assert "projection_gathers" in out["boundary_early_release"]
     assert "boundary_early_release" in out["batch_dense_gemms"]
     assert out["draft_head"].startswith("rows 15-16") and out["drafter_hops"].startswith("rows 13-14")
@@ -135,8 +166,21 @@ def test_every_lever_left_out_has_a_reason():
 
 def test_refused_names_are_registered_levers():
     assert set(hyb_levers.REFUSED) <= dispatch.FAST_PATH_NAMES
-    assert hyb_levers.HYB_S0_LEVERS <= dispatch.FAST_PATH_NAMES
-    assert not set(hyb_levers.REFUSED) & hyb_levers.HYB_S0_LEVERS
+    assert hyb_levers.HYB_LEVERS <= dispatch.FAST_PATH_NAMES
+    assert not set(hyb_levers.REFUSED) & hyb_levers.HYB_LEVERS
+    assert set(hyb_levers.S1_SWITCHED_OFF) == hyb_levers.HYB_S1_LEVERS
+
+
+def test_switched_off_s1_knob_is_dropped_with_its_reason():
+    kept, dropped = hyb_levers.filter_snapshot(
+        {"MUSESPARK_OPEN_LEVER_MULTI_REQUEST_POST_ATTENTION_HOP": "on"},
+        S0_SM103,
+        dispatch.FAST_PATH_NAMES,
+        tep_levers.PREFIX,
+        tep_levers.SEP,
+        require=False,
+    )
+    assert not kept and "TRTLLM_MSO_DISABLE_HYB_WIDE_HOP" in dropped[0]
 
 
 # ------------------------------------------------------------------------------------------ knob filtering
@@ -209,7 +253,7 @@ def test_compose_on_the_group_view_plans_s0_agreed_over_the_group(composable, di
         snapshot={},
         comm_mapping=view,
     )
-    assert plan.paths and plan.paths <= S0_SM103
+    assert plan.paths and plan.paths <= SERVED_SM103
     assert plan.levers.deployment.tp == 4 and plan.levers.deployment.sm == 103
     # One agreement, over the group's 4 ranks (not the world's 8).
     assert set(distributed.groups) == {4} and distributed.groups[4].calls == 1
@@ -257,3 +301,13 @@ def test_world_agreement_raises_its_own_compose_error(distributed):
 def test_plan_items_name_the_composition_and_levers():
     items = hyb.plan_items(_plan("preattn_prep"), SM103)
     assert items[0].endswith("composition sm103 tp4") and "preattn_prep" in items[1]
+    assert not any("S1d" in item for item in items)
+    assert hyb.plan_items(_plan("preattn_prep"), SM103, True)[-1].endswith("S1d unpool_rows on")
+
+
+def test_world_agreement_one_group_without_s1d(distributed):
+    """B4 covers the S1d switch: a group that would not install the row-slice unpool raises on every rank."""
+    plan = _plan("preattn_prep")
+    distributed.rewrite[8] = lambda rank, items: hyb.plan_items(plan, SM103, False) if rank >= 4 else items
+    with pytest.raises(ValueError, match="S1d unpool_rows"):
+        hyb.agree_world(adp_mapping(8, 0), plan, SM103, None, True)

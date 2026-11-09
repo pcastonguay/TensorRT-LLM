@@ -97,7 +97,8 @@ class TestGroupJoinGuard:
 def test_no_s0_lever_builds_lazily():
     assert not hyb_levers.HYB_S0_LEVERS & hyb_levers.LAZY_COLLECTIVE_LEVERS
     for composition in hyb.hyb_compositions().values():
-        assert not composition.served & hyb_levers.LAZY_COLLECTIVE_LEVERS
+        # S1b serves the multi-request hop only with its transport built at load.
+        assert composition.served & hyb_levers.LAZY_COLLECTIVE_LEVERS <= hyb_levers.BUILT_AT_LOAD
 
 
 def _core(**armed):
@@ -109,9 +110,12 @@ def _core(**armed):
 def test_hyb_decode_target_refuses_a_lazy_transport():
     hyb.DecodeTarget(_core())
     with pytest.raises(ValueError, match="B3"):
-        hyb.DecodeTarget(_core(_wide_hop=object()))
+        hyb.DecodeTarget(_core(_wide_hop=SimpleNamespace(wide_factory=lambda: None, wide=None)))
     with pytest.raises(ValueError, match="projection_publish"):
         hyb.DecodeTarget(_core(_published_projections=object()))
+    # S1b: the multi-request hop with its transport built at load (no factory left) is served.
+    target = hyb.DecodeTarget(_core(_wide_hop=SimpleNamespace(wide_factory=None, wide=object())))
+    assert target.wide_hop is not None and target.rows_unpool is None
 
 
 def test_hyb_prefill_target_refuses_sequence_parallel(monkeypatch):
