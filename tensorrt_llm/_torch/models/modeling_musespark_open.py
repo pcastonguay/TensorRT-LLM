@@ -58,6 +58,9 @@ lever can be A/B'd on one image; see the ``_*_enabled`` helpers for rationale):
   tokens or more by visiting only each token's local expert slots.
 - ``MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP`` (default off): overlap the router with the
   pool projection for batches of 129..512 tokens too.
+- ``MUSESPARK_OPEN_EP_PREPARE_OVERLAP`` (default off): overlap the router with the
+  pool projection also on MoE layers that have a communication strategy (attention
+  DP + EP all-to-all). Same kernels on two streams: bitwise.
 - ``MUSESPARK_OPEN_LARGE_NORM_GATE`` (default off): fuse H64 attention norm/gate with
   the reference reduction order above 128 tokens.
 - ``MUSESPARK_OPEN_OVERLAP_SP_PROJECTION`` (default off): overlap two output-projection
@@ -848,6 +851,30 @@ def _large_prepare_overlap_enabled() -> bool:
     and any graph capture.
     """
     return os.environ.get("MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _ep_prepare_overlap_enabled() -> bool:
+    """Whether the router / pool overlap also runs on MoE layers with a communication strategy.
+
+    Off unless MUSESPARK_OPEN_EP_PREPARE_OVERLAP names a truthy value. Without it
+    ``prepare_moe_inputs`` keeps the two on one stream whenever ``experts.comm``
+    is set (attention DP with an EP all-to-all), so a DEP rank pays router + pool
+    back to back. With it those layers take the same two-stream path as the
+    comm-less ones: the router (and its routing, which the scheduler's routing
+    call then finds in the memo) on the current stream, the pool GEMM and the
+    pre-expert norm on the aux stream, joined before the dispatch reads either.
+    The kernels and their launch parameters are the serial path's (the router's
+    small-batch launch tuning stays keyed on ``comm is None``), so the outputs are
+    bitwise the serial ones. Nothing in the window is a collective, so ranks that
+    take different sides of the row limit stay in lockstep. Resolved at module
+    construction, before warmup and any graph capture.
+    """
+    return os.environ.get("MUSESPARK_OPEN_EP_PREPARE_OVERLAP", "0").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -2161,6 +2188,8 @@ class MuseSparkOpenMoE(nn.Module):
             and torch.cuda.is_available()
             and fused_kernels_supported(torch.cuda.get_device_capability())
         )
+        # Resolved once here, before warmup and any graph capture.
+        self._ep_prepare_overlap = _ep_prepare_overlap_enabled()
         # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t; 1 = stock):
         # the t ranks of a group hold the same rows (their attention is TP over
         # the group), so each rank sends only its 1/t row slice through this
@@ -2505,17 +2534,30 @@ class MuseSparkOpenMoE(nn.Module):
         )
         return Fp4QuantizedTensor(fp4.view(torch.uint8), sf.view(torch.uint8), is_sf_swizzled=False)
 
-    def prepare_moe_inputs(self, hidden_states: torch.Tensor):
-        """Overlap small-batch pooling with router preparation."""
-        overlap = (
+    def _prepare_overlap(self, hidden_states: torch.Tensor) -> bool:
+        """Whether ``prepare_moe_inputs`` runs the pool projection on the aux stream.
+
+        Layers with a communication strategy (attention DP + EP all-to-all) stay
+        serial unless ``MUSESPARK_OPEN_EP_PREPARE_OVERLAP`` is set
+        (``_ep_prepare_overlap_enabled``) or a modeling_v2 target arms
+        ``_ep_prepare_overlap`` (the MSO hybrid target, by default).
+        """
+        return (
             getattr(self, "_prepare_stream", None) is not None
             and hidden_states.is_cuda
             and 0
             < hidden_states.shape[0]
             <= getattr(self, "_prepare_overlap_max_tokens", _PREPARE_OVERLAP_MAX_TOKENS)
             and not torch.compiler.is_compiling()
-            and getattr(self.experts, "comm", None) is None
+            and (
+                getattr(self.experts, "comm", None) is None
+                or getattr(self, "_ep_prepare_overlap", False)
+            )
         )
+
+    def prepare_moe_inputs(self, hidden_states: torch.Tensor):
+        """Overlap small-batch pooling with router preparation."""
+        overlap = self._prepare_overlap(hidden_states)
         main_stream = torch.cuda.current_stream() if overlap else None
         if overlap:
             self._prepare_stream.wait_stream(main_stream)
