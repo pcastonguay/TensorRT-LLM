@@ -74,7 +74,12 @@ def run_rank(world):
             recv, _, _ = trtllm_ops.moe_a2a_dispatch(experts, payloads, a2a.workspace, a2a.metainfo, rt,
                                                            rank, world, TOP_K, NUM_EXPERTS, None, False, None, None,
                                                            False, None, scale)
-            return [r.clone() for r in recv]
+            snap = [r.clone() for r in recv]
+            torch.cuda.synchronize()
+            # No combine follows these dispatch-only rounds, so nothing else stops a fast peer's next dispatch from
+            # writing this rank's receive buffers before the snapshot is taken.
+            tensorrt_llm.mpi_barrier()
+            return snap
 
         res = []
         for i, (n_all, s, mode) in enumerate(ROUNDS):
