@@ -91,6 +91,22 @@ def _tep(m: Any) -> bool:
     )
 
 
+def _dep(m: Any) -> bool:
+    """Attention DP over every rank (4, 8, 16 or 32) with the experts split over all of them, as the DEP target
+    checks it at construction (``engagement.is_dep``)."""
+    from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep.engagement import is_dep
+
+    return is_dep(m)
+
+
+def _dep_routed() -> bool:
+    """Whether the DEP target takes its topology. Off by default: ``TRTLLM_MSO_ENABLE_DEP=1`` opts in, and
+    ``TRTLLM_MSO_DISABLE_DEP=1`` keeps the built-in model even then."""
+    from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep import switches
+
+    return switches.enabled(switches.DEP)
+
+
 #: GB300 TEP8 F11 (``muse_spark_open_816b_a42b_nvfp4__sm_103__tep8``): opt-in, the same switch the served GB300
 #: TEP8 images read (``sm107_defaults.SM103_TEP8_F11_ENV`` there).
 _SM103_TEP8_F11_ENV = "MUSESPARK_OPEN_SM103_TEP8_F11"
@@ -131,6 +147,18 @@ def route(
     capability = tuple(compute_capability)
     served = capability in (_SM103, _SM107) and shape == _SHAPE and _tep(mapping)
     if not served:
+        # The generation worker on sm107 with attention DP over every rank and the experts
+        # split over all of them (DEP4/8/16/32), opt-in (TRTLLM_MSO_ENABLE_DEP=1). The target
+        # checks the rest of the deployment (MoE identity, KV and checkpoint formats) when built.
+        if capability == _SM107 and shape == _SHAPE and _dep(mapping) and _dep_routed():
+            # fmt: off
+            # isort: off
+            from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep
+            # isort: on
+            # fmt: on
+
+            return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep
+
         raise NoTarget(
             f"compute capability {compute_capability}, "
             f"config shape {shape}, parallel ws={mapping.world_size} tp={mapping.tp_size} "
@@ -138,7 +166,9 @@ def route(
             f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp}; the "
             "musespark_open targets are Muse-Spark-Open-816B-A42B on sm103 and on sm107, "
             "attention tensor-parallel and the experts expert-parallel over the same ranks at "
-            "any size (moe_tp 1, pp 1, cp 1, no attention DP)"
+            "any size (moe_tp 1, pp 1, cp 1, no attention DP), and on sm107 attention DP over 4, "
+            "8, 16 or 32 ranks with the experts over all of them (DEP, opt-in with "
+            "TRTLLM_MSO_ENABLE_DEP=1)"
         )
 
     # One line per target, and at this depth, on purpose: the claims suite reads the
