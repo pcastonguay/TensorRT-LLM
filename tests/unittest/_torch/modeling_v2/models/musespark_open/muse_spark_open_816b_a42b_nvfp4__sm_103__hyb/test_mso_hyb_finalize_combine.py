@@ -221,3 +221,15 @@ def test_install_stage_failure_is_agreed(monkeypatch):
     with pytest.raises(ValueError, match="finalize_into_combine"):
         hyb.install_stages(SimpleNamespace(), plan, (10, 3), None, "view", rows_on=False, adopt=adopt, fic_on=True,
                            fic_install=bad)
+
+
+def test_into_launch_takes_every_builtin_launch_keyword():
+    """Stack (E5 + hyb-glue): the built-in tile launch is called with hyb-glue's ``out_dtype`` keyword (FP32 when glue
+    is off), so the E5 stand-in must accept every keyword of the launch it replaces."""
+    import inspect
+
+    builtin = inspect.signature(mso._fused_post_expert_norm_combine).parameters
+    into = inspect.signature(fic._IntoLaunch.__call__).parameters
+    missing = [n for n, p in builtin.items() if (p.kind == p.KEYWORD_ONLY or p.default is not p.empty) and n not in into]
+    assert not missing, missing
+    assert "out_dtype" in into and into["out_dtype"].default is None

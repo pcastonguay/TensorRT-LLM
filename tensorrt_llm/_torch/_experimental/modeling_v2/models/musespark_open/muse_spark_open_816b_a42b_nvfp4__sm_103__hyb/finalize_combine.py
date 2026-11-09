@@ -72,7 +72,11 @@ class _IntoLaunch:
         top_k: int,
         hidden_size: int,
         num_warps: int = _builtin._FINALIZE_NUM_WARPS,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
+        # out_dtype (hyb-glue's finalize dtype; the built-in passes FP32 when glue is off): ignored here, the
+        # launch stores the payload's own BF16 (what the caller casts to anyway, so its cast stays a no-op).
+        del out_dtype
         out = self.out
         if tuple(out.shape) != (num_tokens, hidden_size) or out.stride(0) != hidden_size or out.stride(1) != 1:
             raise RuntimeError(f"{TAG}: payload {tuple(out.shape)} for {num_tokens} x {hidden_size}")
