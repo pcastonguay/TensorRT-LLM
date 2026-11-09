@@ -2151,8 +2151,9 @@ __global__ void moeA2ACombineKernel(
 // top-k tree as vectorized_combine_impl, missing routes = 0.0f, same float->T cast_store): bitwise.
 // Readiness guard kept: the first warp of every block still waits for all ep_size flags before the block ends
 // (the next round's dispatch may write into a peer only after that peer's combine signal).
-// Ordering: the polling lane's fence.acquire.sys after it observes a flag, then a CTA-scope release/acquire
-// through the shared ready mask (fence-fence pattern), so every thread's pull is ordered after the flag.
+// Ordering: the polling lane re-reads an observed flag with ld.acquire.sys (no fence.sys: a fence per newly ready
+// batch cost ~7 us per round in the 4-GPU microbench), then a CTA-scope fence pair through the shared ready mask,
+// so every thread's pull is ordered after its peer's flag.
 // BF16 / FP16 payloads, 16-byte vectors, PASSES = ceil(row bytes / (blockDim * 16)) <= 4, top_k <= 10,
 // PASSES * top_k <= 32 (raw registers), ep_size <= 32; anything else runs the standard kernel.
 // ============================================================================
@@ -2340,63 +2341,47 @@ __global__ void __launch_bounds__(kEagerMaxBlock) moeA2ACombineEagerKernel(const
 
     vec_t<T, kElems> raw[PASSES][TOP_K];
 
+    // Readiness: lane j of the first warp polls peer j (relaxed); when it sees the flag it re-reads it with
+    // ld.acquire.sys (acquire on that lane only, no fence.sys), then fence.cta + atomicOr into the shared ready mask.
+    // Every thread reads the mask (volatile) and, when it grew, fence.cta before pulling: fence-fence CTA-scope
+    // synchronization after the lane's sys-scope acquire, so each pull is ordered after its peer's flag.
 #if DISABLE_SYNC_FOR_PROFILING
-    uint32_t seen = all_ranks;
-    uint32_t const ready_all = all_ranks;
+    uint32_t ready = all_ranks;
 #else
-    uint32_t seen = 0U; // first warp: peers whose flag it has observed (warp-uniform)
+    uint32_t ready = 0U;
+    bool my_seen = false; // first warp, lane j: peer j observed (lanes >= ep_size: nothing to poll)
 #endif
     auto const t_start = clock64();
     while (true)
     {
 #if !DISABLE_SYNC_FOR_PROFILING
-        uint32_t ready;
-        if (is_first_warp)
+        if (is_first_warp && !my_seen)
         {
-            uint32_t mine = 0U;
 #pragma unroll 1
             for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
             {
-                if (!((seen >> peer_rank) & 1U))
+                uint32_t const* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
+                uint32_t flag_value;
+                asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr));
+                if (flag_value == expected_value)
                 {
-                    uint32_t const* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
-                    uint32_t flag_value;
-                    asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr));
-                    if (flag_value == expected_value)
-                    {
-                        mine |= 1U << peer_rank;
-                    }
+                    asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr) : "memory");
+                    __threadfence_block();
+                    atomicOr(&s_ready, 1U << peer_rank);
+                    my_seen = true;
                 }
             }
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1)
+            if (lane_id >= ep_size)
             {
-                mine |= __shfl_xor_sync(0xFFFFFFFFU, mine, o);
+                my_seen = true;
             }
-            uint32_t const newly = mine;
-            if (newly != 0U)
-            {
-#if TLLM_MOE_A2A_COMPILE_SM90
-                asm volatile("fence.acquire.sys;" ::: "memory");
-#else
-                asm volatile("fence.acq_rel.sys;" ::: "memory");
-#endif
-                seen |= newly;
-                __threadfence_block();
-                if (lane_id == 0)
-                {
-                    *reinterpret_cast<uint32_t volatile*>(&s_ready) = seen;
-                }
-            }
-            ready = seen;
         }
-        else
+        uint32_t const now = *reinterpret_cast<uint32_t volatile*>(&s_ready);
+        if (now != ready)
         {
-            ready = *reinterpret_cast<uint32_t volatile*>(&s_ready);
             __threadfence_block();
+            ready = now;
         }
-#else
-        uint32_t const ready = ready_all;
 #endif
 
 #pragma unroll
@@ -2422,7 +2407,8 @@ __global__ void __launch_bounds__(kEagerMaxBlock) moeA2ACombineEagerKernel(const
             }
         }
 
-        bool const done = pending == 0U && (!is_first_warp || seen == all_ranks);
+        // Readiness guard: the first warp leaves only after all ep_size flags (next round's dispatch).
+        bool const done = pending == 0U && (!is_first_warp || ready == all_ranks);
         if (done)
         {
             break;
@@ -2430,8 +2416,7 @@ __global__ void __launch_bounds__(kEagerMaxBlock) moeA2ACombineEagerKernel(const
 #if !DISABLE_SYNC_FOR_PROFILING
         if (__builtin_expect(check_timeout(t_start, ptrs.timeout_cycles), 0))
         {
-            printf("combine(eager): ---Rank %d timed out waiting for completion flags (seen 0x%x)\n", rank_id,
-                is_first_warp ? seen : *reinterpret_cast<uint32_t volatile*>(&s_ready));
+            printf("combine(eager): ---Rank %d timed out waiting for completion flags (ready 0x%x)\n", rank_id, ready);
             asm volatile("trap;");
             return;
         }

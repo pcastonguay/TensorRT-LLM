@@ -92,7 +92,7 @@ def test_trigger_placement_and_readiness_guard():
         assert body.count("cudaTriggerProgrammaticLaunchCompletion();") == 2, sig
     eager = _function(cu, "moeA2ACombineEagerKernel(const CombineKernelPointers ptrs,")
     # readiness guard: the first warp leaves the poll loop only after all ep_size flags
-    assert "bool const done = pending == 0U && (!is_first_warp || seen == all_ranks);" in eager
-    assert "fence.acquire.sys" in eager and "__threadfence_block();" in eager
+    assert "bool const done = pending == 0U && (!is_first_warp || ready == all_ranks);" in eager
+    assert "ld.acquire.sys.u32" in eager and "__threadfence_block();" in eager and "fence.acquire.sys" not in eager
     # missing routes contribute +0.0 like the standard kernel's fill(0.0f)
     assert "? static_cast<float>(raw[p][k][j]) : 0.0f;" in eager
