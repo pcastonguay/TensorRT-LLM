@@ -117,7 +117,10 @@ def run_head(world, rank, vocab):
         exact = (x.double() @ ref.weight.double().t())
         err_got = float((got.double() - exact).abs().max())
         err_want = float((want.double() - exact).abs().max())
-        within = err_got <= max(err_want, float(_ulp_bf16(exact.float()).max())) * 1.0001
+        # The model's vocabulary (202048) splits evenly; at an odd synthetic vocabulary the built-in head runs an
+        # unaligned-N kernel, so the bound there is one ulp of the largest logit beyond the built-in head's error.
+        slack = 0.0 if vocab % world == 0 else float(_ulp_bf16(exact.float()).max())
+        within = err_got <= max(err_want, float(_ulp_bf16(exact.float()).max())) * 1.0001 + slack
         top2 = want.topk(2, dim=-1).values
         clear = (top2[:, 0] - top2[:, 1]) > 2 * max(err_got, err_want)
         same_argmax = bool((got.argmax(-1) == want.argmax(-1))[clear].all())
