@@ -316,6 +316,17 @@ struct MoeA2ACombineParams
     // Fold-prepare: the dispatch already advanced flag_val to this round's combine value, so prepare-combine
     // does not bump it and is not launched at all when it has no payload work (prepare_num_tokens == 0).
     bool fold_prepare{false};
+    // Eager pull (TLLM_MOE_A2A_COMBINE_EAGER_PULL=1, fence path only): each combine block pulls a peer's rows
+    // as soon as that peer's readiness flag is seen instead of after all ep_size flags, so the pull overlaps
+    // the wait for the slowest rank. Same loads, same reduction order: bitwise. Refused (standard kernel)
+    // with a rank mask, an FP8 combine, ep_size > 32, a row that is not 16-byte vectorizable or > 4 passes.
+    bool eager_pull{false};
+    // Early trigger (TLLM_MOE_A2A_COMBINE_EARLY_TRIGGER=1, fence path): the combine triggers its programmatic
+    // dependents right after its own grid-dependency wait instead of at the end, so a PDL-aware successor
+    // (e.g. the unpool GEMM, which prefetches its weight operand before its own dependency wait) becomes
+    // resident during the combine's readiness barrier. The successor still reads the combine output only
+    // after cudaGridDependencySynchronize (= full completion of the combine grid): no data change.
+    bool early_trigger{false};
     uint32_t cft_peer_le_ids[kMaxRanks];    // LE ID per target rank
     uint64_t cft_le_combine_payload_base;   // LE byte offset for combine payload (region C)
     uint64_t cft_le_combine_counter_base;   // LE byte offset for combine counters

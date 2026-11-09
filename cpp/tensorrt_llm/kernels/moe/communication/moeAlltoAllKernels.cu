@@ -23,9 +23,11 @@
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllCftSupport.h"
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllKernels.h"
 #include "tensorrt_llm/kernels/quantization.cuh"
+
 #include <cerrno>
 #include <cooperative_groups.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <type_traits>
 
@@ -2016,7 +2018,7 @@ template <typename T, int TOP_K, bool LOW_PRECISION, bool ENABLE_RANK_MASK>
 __global__ void moeA2ACombineKernel(
     const CombineKernelPointers ptrs, // Combine-specific struct, src_data_ptrs[0] is output
     int max_tokens_per_rank, int elements_per_token, int local_num_tokens, int rank_id, int ep_size,
-    int stride_per_token)
+    int stride_per_token, bool early_trigger)
 {
     using InputT = std::conditional_t<LOW_PRECISION, __nv_fp8_e4m3, T>;
 
@@ -2040,6 +2042,12 @@ __global__ void moeA2ACombineKernel(
 
 #if TLLM_MOE_A2A_COMPILE_SM90
     cudaGridDependencySynchronize();
+    // TLLM_MOE_A2A_COMBINE_EARLY_TRIGGER: let a PDL-aware successor become resident during the readiness
+    // barrier (it still waits for this grid's completion before reading the output).
+    if (early_trigger)
+    {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
 #endif
 
 #if !DISABLE_SYNC_FOR_PROFILING
@@ -2125,7 +2133,337 @@ __global__ void moeA2ACombineKernel(
     vectorized_combine<TOP_K, T, InputT>(
         token_output, size_per_token, stride_per_token, rank_id, max_tokens_per_rank, ptrs);
 #if TLLM_MOE_A2A_COMPILE_SM90
-    cudaTriggerProgrammaticLaunchCompletion();
+    if (!early_trigger)
+    {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+}
+
+// ============================================================================
+// Eager-pull fence combine (TLLM_MOE_A2A_COMBINE_EAGER_PULL=1, default off)
+// ----------------------------------------------------------------------------
+// The standard fence combine waits for ALL ep_size readiness flags and only then pulls the token's top-k rows,
+// so the pull bytes sit behind the slowest rank. Here the first warp of every block keeps polling the flags and
+// publishes the set of ready peers in shared memory; every thread pulls the rows it owns from a peer as soon as
+// that peer is ready (raw bytes into registers, PASSES vectors per k), so the pull from the early peers overlaps
+// the wait for the late ones. After all rows are in, the reduction is the standard one (same per-element
+// top-k tree as vectorized_combine_impl, missing routes = 0.0f, same float->T cast_store): bitwise.
+// Readiness guard kept: the first warp of every block still waits for all ep_size flags before the block ends
+// (the next round's dispatch may write into a peer only after that peer's combine signal).
+// Ordering: the polling lane's fence.acquire.sys after it observes a flag, then a CTA-scope release/acquire
+// through the shared ready mask (fence-fence pattern), so every thread's pull is ordered after the flag.
+// BF16 / FP16 payloads, 16-byte vectors, PASSES = ceil(row bytes / (blockDim * 16)) <= 4, top_k <= 10,
+// PASSES * top_k <= 32 (raw registers), ep_size <= 32; anything else runs the standard kernel.
+// ============================================================================
+
+// Scalar copy of vectorized_combine_impl's per-element top-k reduction tree (same pairs, same order).
+template <int TOP_K>
+__device__ __forceinline__ float eager_topk_tree(float (&v)[TOP_K])
+{
+    if constexpr (TOP_K == 22)
+    {
+        v[0] += v[1];
+        v[2] += v[3];
+        v[4] += v[5];
+        v[6] += v[7];
+        v[8] += v[9];
+        v[10] += v[11];
+        v[12] += v[13];
+        v[14] += v[15];
+        v[16] += v[17];
+        v[18] += v[19];
+        v[20] += v[21];
+        v[0] += v[2];
+        v[4] += v[6];
+        v[8] += v[10];
+        v[12] += v[14];
+        v[16] += v[18];
+        v[0] += v[4];
+        v[8] += v[12];
+        v[16] += v[20];
+        v[0] += v[8];
+        v[0] += v[16];
+    }
+    else if constexpr (TOP_K == 16)
+    {
+        v[0] += v[1];
+        v[2] += v[3];
+        v[4] += v[5];
+        v[6] += v[7];
+        v[8] += v[9];
+        v[10] += v[11];
+        v[12] += v[13];
+        v[14] += v[15];
+        v[0] += v[2];
+        v[4] += v[6];
+        v[8] += v[10];
+        v[12] += v[14];
+        v[0] += v[4];
+        v[8] += v[12];
+        v[0] += v[8];
+    }
+    else if constexpr (TOP_K == 10)
+    {
+        v[0] += v[1];
+        v[2] += v[3];
+        v[4] += v[5];
+        v[6] += v[7];
+        v[8] += v[9];
+        v[0] += v[2];
+        v[4] += v[6];
+        v[0] += v[4];
+        v[0] += v[8];
+    }
+    else if constexpr (TOP_K == 8)
+    {
+        v[0] += v[1];
+        v[2] += v[3];
+        v[4] += v[5];
+        v[6] += v[7];
+        v[0] += v[2];
+        v[4] += v[6];
+        v[0] += v[4];
+    }
+    else if constexpr (TOP_K == 6)
+    {
+        v[0] += v[1];
+        v[2] += v[3];
+        v[4] += v[5];
+        v[0] += v[2];
+        v[0] += v[4];
+    }
+    else if constexpr (TOP_K == 4)
+    {
+        v[0] += v[1];
+        v[2] += v[3];
+        v[0] += v[2];
+    }
+    else if constexpr (TOP_K == 2)
+    {
+        v[0] += v[1];
+    }
+    else if constexpr (TOP_K == 1)
+    {
+        // nothing to do
+    }
+    else
+    {
+#pragma unroll
+        for (int k = 1; k < TOP_K; ++k)
+        {
+            v[0] += v[k];
+        }
+    }
+    return v[0];
+}
+
+template <typename T, int TOP_K, int PASSES>
+__global__ void moeA2ACombineEagerKernel(const CombineKernelPointers ptrs, int max_tokens_per_rank,
+    int elements_per_token, int local_num_tokens, int rank_id, int ep_size, int stride_per_token, bool early_trigger)
+{
+    using flashinfer::vec_t;
+    constexpr int kVec = 16;
+    constexpr int kElems = kVec / static_cast<int>(sizeof(T));
+
+    int const local_token_idx = blockIdx.x;
+    int const size_per_token = elements_per_token * static_cast<int>(sizeof(T));
+
+    if (local_num_tokens == 0)
+    {
+        if (local_token_idx > 0)
+            return;
+    }
+    else if (local_token_idx >= local_num_tokens)
+    {
+        return;
+    }
+
+    __shared__ uint32_t s_ready;
+    if (threadIdx.x == 0)
+    {
+        s_ready = 0U;
+    }
+
+#if TLLM_MOE_A2A_COMPILE_SM90
+    cudaGridDependencySynchronize();
+    if (early_trigger)
+    {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+    __syncthreads();
+
+    int const lane_id = threadIdx.x % warpSize;
+    bool const is_first_warp = threadIdx.x < warpSize;
+    uint32_t const all_ranks = ep_size >= 32 ? 0xFFFFFFFFU : ((1U << ep_size) - 1U);
+
+#if !DISABLE_SYNC_FOR_PROFILING
+    uint32_t const expected_value = *ptrs.flag_val;
+    if (is_first_warp && blockIdx.x == 0)
+    {
+        // Signal readiness to all peers (same stores as the standard combine).
+#pragma unroll 1
+        for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
+        {
+            uint32_t* flag_addr = &ptrs.completion_flags[peer_rank][rank_id];
+            asm volatile("st.relaxed.sys.u32 [%0], %1;" ::"l"(flag_addr), "r"(expected_value));
+        }
+    }
+#endif
+
+    // This token's routes: pending bit k = route k still to be pulled.
+    int target_rank[TOP_K];
+    uint8_t const* src_row[TOP_K];
+    uint32_t pending = 0U;
+    uint32_t used = 0U;
+    if (local_num_tokens > 0)
+    {
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k)
+        {
+            int const tr = ptrs.topk_target_ranks[local_token_idx * TOP_K + k];
+            int const dst_idx = ptrs.topk_send_indices[local_token_idx * TOP_K + k];
+            target_rank[k] = tr;
+            src_row[k] = nullptr;
+            if (dst_idx >= 0)
+            {
+                size_t const base_token
+                    = (static_cast<size_t>(rank_id) * static_cast<size_t>(max_tokens_per_rank)
+                          + static_cast<size_t>(dst_idx))
+                    * static_cast<size_t>(stride_per_token);
+                src_row[k] = static_cast<uint8_t const*>(ptrs.recv_buffers[tr][0]) + base_token;
+                pending |= 1U << k;
+                used |= 1U << k;
+            }
+        }
+    }
+
+    vec_t<T, kElems> raw[PASSES][TOP_K];
+
+#if DISABLE_SYNC_FOR_PROFILING
+    uint32_t seen = all_ranks;
+    uint32_t const ready_all = all_ranks;
+#else
+    uint32_t seen = 0U; // first warp: peers whose flag it has observed (warp-uniform)
+#endif
+    auto const t_start = clock64();
+    while (true)
+    {
+#if !DISABLE_SYNC_FOR_PROFILING
+        uint32_t ready;
+        if (is_first_warp)
+        {
+            uint32_t mine = 0U;
+#pragma unroll 1
+            for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
+            {
+                if (!((seen >> peer_rank) & 1U))
+                {
+                    uint32_t const* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
+                    uint32_t flag_value;
+                    asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr));
+                    if (flag_value == expected_value)
+                    {
+                        mine |= 1U << peer_rank;
+                    }
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+            {
+                mine |= __shfl_xor_sync(0xFFFFFFFFU, mine, o);
+            }
+            uint32_t const newly = mine;
+            if (newly != 0U)
+            {
+#if TLLM_MOE_A2A_COMPILE_SM90
+                asm volatile("fence.acquire.sys;" ::: "memory");
+#else
+                asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
+                seen |= newly;
+                __threadfence_block();
+                if (lane_id == 0)
+                {
+                    *reinterpret_cast<uint32_t volatile*>(&s_ready) = seen;
+                }
+            }
+            ready = seen;
+        }
+        else
+        {
+            ready = *reinterpret_cast<uint32_t volatile*>(&s_ready);
+            __threadfence_block();
+        }
+#else
+        uint32_t const ready = ready_all;
+#endif
+
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k)
+        {
+            if (((pending >> k) & 1U) && ((ready >> target_rank[k]) & 1U))
+            {
+#pragma unroll
+                for (int p = 0; p < PASSES; ++p)
+                {
+                    int const offset = (threadIdx.x + p * blockDim.x) * kVec;
+                    if (offset < size_per_token)
+                    {
+                        raw[p][k].load(reinterpret_cast<T const*>(src_row[k] + offset));
+                    }
+                }
+                pending &= ~(1U << k);
+            }
+        }
+
+        bool const done = pending == 0U && (!is_first_warp || seen == all_ranks);
+        if (done)
+        {
+            break;
+        }
+#if !DISABLE_SYNC_FOR_PROFILING
+        if (__builtin_expect(check_timeout(t_start, ptrs.timeout_cycles), 0))
+        {
+            printf("combine(eager): ---Rank %d timed out waiting for completion flags (seen 0x%x)\n", rank_id,
+                is_first_warp ? seen : *reinterpret_cast<uint32_t volatile*>(&s_ready));
+            asm volatile("trap;");
+            return;
+        }
+#endif
+    }
+
+    if (local_num_tokens == 0)
+        return;
+
+    T* token_output = static_cast<T*>(ptrs.src_data_ptrs[0]) + local_token_idx * elements_per_token;
+#pragma unroll
+    for (int p = 0; p < PASSES; ++p)
+    {
+        int const offset = (threadIdx.x + p * blockDim.x) * kVec;
+        if (offset < size_per_token)
+        {
+            vec_t<float, kElems> out;
+#pragma unroll
+            for (int j = 0; j < kElems; ++j)
+            {
+                float v[TOP_K];
+#pragma unroll
+                for (int k = 0; k < TOP_K; ++k)
+                {
+                    v[k] = ((used >> k) & 1U) ? static_cast<float>(raw[p][k][j]) : 0.0f;
+                }
+                out[j] = eager_topk_tree<TOP_K>(v);
+            }
+            out.cast_store(token_output + offset / static_cast<int>(sizeof(T)));
+        }
+    }
+#if TLLM_MOE_A2A_COMPILE_SM90
+    if (!early_trigger)
+    {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
 #endif
 }
 
@@ -2533,6 +2871,70 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
         kernel_ptrs.active_rank_mask[w] = params.active_rank_mask[w];
     }
 
+    // TLLM_MOE_A2A_COMBINE_EAGER_PULL: per-peer readiness pull (bitwise); refused -> standard kernel below.
+    if (params.eager_pull)
+    {
+        int const elem_size = static_cast<int>(tensorrt_llm::common::getDTypeSize(params.dtype));
+        int const row_bytes = params.elements_per_token * elem_size;
+        int const passes = (row_bytes + kBlockSize * 16 - 1) / (kBlockSize * 16);
+        char const* refuse = nullptr;
+        if (params.enable_rank_mask)
+            refuse = "rank mask";
+        else if (params.use_low_precision)
+            refuse = "FP8 combine";
+        else if (params.ep_size > 32)
+            refuse = "ep_size > 32";
+        else if (elem_size != 2)
+            refuse = "payload dtype (BF16 / FP16 only)";
+        else if (row_bytes % 16 != 0 || params.reduce_stride_per_token % 16 != 0)
+            refuse = "row not 16-byte vectorizable";
+        else if (passes > 4)
+            refuse = "more than 4 vector passes per thread";
+        else if (params.top_k > 10 || passes * params.top_k > 32)
+            refuse = "top_k > 10 or passes * top_k > 32 (register budget)";
+        if (refuse == nullptr)
+        {
+            static bool logged_on = false;
+            if (!logged_on)
+            {
+                logged_on = true;
+                std::fprintf(stderr, "[moe_a2a] combine_eager_pull engaged (passes=%d block=%d ep=%d)\n", passes,
+                    kBlockSize, params.ep_size);
+            }
+            SWITCH_DTYPE(params.dtype, T, {
+                if constexpr (sizeof(T) == 2)
+                {
+                    SWITCH_TOP_K(params.top_k, TOP_K, {
+                      if constexpr (TOP_K <= 10)
+                      {
+                        auto launch_eager = [&](auto kernel_fn)
+                        {
+                            launchWithPdlWhenEnabled("moeA2ACombineEagerKernel", kernel_fn, grid, kBlockSize, 0,
+                                params.stream, kernel_ptrs, params.max_tokens_per_rank, params.elements_per_token,
+                                params.local_num_tokens, params.ep_rank, params.ep_size,
+                                params.reduce_stride_per_token, params.early_trigger);
+                        };
+                        switch (passes)
+                        {
+                        case 1: launch_eager(moeA2ACombineEagerKernel<T, TOP_K, 1>); break;
+                        case 2: launch_eager(moeA2ACombineEagerKernel<T, TOP_K, 2>); break;
+                        case 3: launch_eager(moeA2ACombineEagerKernel<T, TOP_K, 3>); break;
+                        default: launch_eager(moeA2ACombineEagerKernel<T, TOP_K, 4>); break;
+                        }
+                      }
+                    });
+                }
+            });
+            return;
+        }
+        static bool logged_refuse = false;
+        if (!logged_refuse)
+        {
+            logged_refuse = true;
+            std::fprintf(stderr, "[moe_a2a] combine_eager_pull refused (%s): standard combine\n", refuse);
+        }
+    }
+
     SWITCH_BOOL(params.enable_rank_mask, ENABLE_RANK_MASK, {
         SWITCH_DTYPE(params.dtype, T, {
             SWITCH_BOOL(params.use_low_precision, LOW_PRECISION, {
@@ -2540,7 +2942,7 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
                     auto kernel_fn = moeA2ACombineKernel<T, TOP_K, LOW_PRECISION, ENABLE_RANK_MASK>;
                     launchWithPdlWhenEnabled("moeA2ACombineKernel", kernel_fn, grid, kBlockSize, 0, params.stream,
                         kernel_ptrs, params.max_tokens_per_rank, params.elements_per_token, params.local_num_tokens,
-                        params.ep_rank, params.ep_size, params.reduce_stride_per_token);
+                        params.ep_rank, params.ep_size, params.reduce_stride_per_token, params.early_trigger);
                 });
             });
         });

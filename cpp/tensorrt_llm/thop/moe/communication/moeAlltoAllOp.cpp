@@ -71,6 +71,34 @@ static bool moeA2AFoldPrepareEnabled()
     return enabled;
 }
 
+// Combine-side switches (default off, fence combine only, read once per process like the fold switch):
+//   TLLM_MOE_A2A_COMBINE_EAGER_PULL=1   per-peer readiness pull (moeA2ACombineEagerKernel), bitwise.
+//   TLLM_MOE_A2A_COMBINE_EARLY_TRIGGER=1 trigger PDL dependents right after the combine's own dependency wait.
+static bool moeA2AEnvSwitch(char const* name, char const* what)
+{
+    char const* v = std::getenv(name);
+    bool const on = v != nullptr && std::string(v) == "1";
+    if (on)
+    {
+        std::fprintf(stderr, "[moe_a2a] %s ON (%s)\n", name, what);
+    }
+    return on;
+}
+
+static bool moeA2ACombineEagerPullEnabled()
+{
+    static bool const enabled = moeA2AEnvSwitch(
+        "TLLM_MOE_A2A_COMBINE_EAGER_PULL", "combine pulls each peer's rows as soon as its flag is seen");
+    return enabled;
+}
+
+static bool moeA2ACombineEarlyTriggerEnabled()
+{
+    static bool const enabled = moeA2AEnvSwitch(
+        "TLLM_MOE_A2A_COMBINE_EARLY_TRIGGER", "combine triggers PDL dependents after its dependency wait");
+    return enabled;
+}
+
 static constexpr size_t CACHELINE_ALIGNMENT = 128;
 
 // ---------------------------------------------------------------------------
@@ -1071,6 +1099,9 @@ torch::Tensor moeA2ACombineOp(torch::Tensor const& payload, int64_t localNumToke
             "TLLM_MOE_A2A_FOLD_PREPARE=1 needs the fence combine without the rank mask "
             "(CFT counted writes / rank mask requested)");
     }
+    // Combine-kernel switches: fence path only (the CFT combine is a different kernel and ignores them).
+    params.eager_pull = !params.use_cft_for_combine && moeA2ACombineEagerPullEnabled();
+    params.early_trigger = !params.use_cft_for_combine && moeA2ACombineEarlyTriggerEnabled();
     // Under fold-prepare the dispatch already stored the combine flag value; prepare-combine then
     // only runs for payload work.
     if (!params.fold_prepare || params.prepare_num_tokens > 0)
