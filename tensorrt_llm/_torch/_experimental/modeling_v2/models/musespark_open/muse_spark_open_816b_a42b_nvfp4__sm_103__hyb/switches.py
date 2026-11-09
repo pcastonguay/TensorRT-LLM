@@ -27,7 +27,7 @@ model, whatever else is set. It raises where it matters, naming the variable:
 from __future__ import annotations
 
 import os
-from typing import Dict, FrozenSet, Mapping, Tuple
+from typing import Dict, FrozenSet, Mapping, Optional, Tuple
 
 ENABLE_PREFIX = "TRTLLM_MSO_ENABLE_"
 DISABLE_PREFIX = "TRTLLM_MSO_DISABLE_"
@@ -45,8 +45,12 @@ HYB_WIDE_HOP = "HYB_WIDE_HOP"
 #: S1d: the per-layer MoE group all-gather folded into the post-FFN boundary (row-slice unpool transport; default on
 #: inside this target).
 HYB_UNPOOL_ROWS = "HYB_UNPOOL_ROWS"
+#: hyb-skew: static EP placement at load (``expert_placement.py``; default off, needs ``EXPERT_PLACEMENT_FILE_ENV``).
+HYB_EXPERT_PLACEMENT = "HYB_EXPERT_PLACEMENT"
+#: The placement file of ``HYB_EXPERT_PLACEMENT`` (a value, not a switch; read only when the item is on).
+EXPERT_PLACEMENT_FILE_ENV = "TRTLLM_MSO_HYB_EXPERT_PLACEMENT_FILE"
 #: Every item this module reads.
-ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS})
+ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_EXPERT_PLACEMENT})
 
 
 def is_set(name: str, value: str) -> bool:
@@ -152,3 +156,26 @@ def disabled(item_id: str) -> bool:
     """
     _check(item_id)
     return item_id in _DISABLED
+
+
+def expert_placement_file(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The placement file when ``HYB_EXPERT_PLACEMENT`` is on, else None (the built-in contiguous expert ownership).
+
+    Raises (ValueError) when the item is on without a file, or on a malformed switch value.
+    """
+    if environ is None:
+        on = enabled(HYB_EXPERT_PLACEMENT)
+        environ = os.environ
+    else:
+        en, dis, bad = scan(environ, frozenset({HYB_EXPERT_PLACEMENT}))
+        if bad:
+            raise ValueError("; ".join(bad.values()))
+        on = HYB_EXPERT_PLACEMENT in en and HYB_EXPERT_PLACEMENT not in dis
+    if not on:
+        return None
+    path = environ.get(EXPERT_PLACEMENT_FILE_ENV, "").strip()
+    if not path:
+        raise ValueError(
+            f"{ENABLE_PREFIX}{HYB_EXPERT_PLACEMENT}=1 needs the placement file in {EXPERT_PLACEMENT_FILE_ENV}"
+        )
+    return path
