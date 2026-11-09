@@ -1152,6 +1152,27 @@ _ARENA_TAG = "drafter context arena: "
 _LEVER_ERROR = "lever table: "
 
 
+class _CommMappingConfig:
+    """``model_config`` read with another ``mapping`` (``with_comm_mapping``); every other
+    attribute is the wrapped config's. Read-only."""
+
+    def __init__(self, model_config: Any, mapping: Any) -> None:
+        object.__setattr__(self, "_wrapped", model_config)
+        object.__setattr__(self, "mapping", mapping)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_wrapped"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"{TAG} a comm-mapping view of the model config is read-only")
+
+
+def with_comm_mapping(model_config: Any, mapping: Any) -> Any:
+    """``model_config`` as ``compose`` and the preconditions read it, with ``mapping`` as its
+    mapping. The engine keeps the original config (its mapping is the executor's)."""
+    return _CommMappingConfig(model_config, mapping)
+
+
 def compose(
     text_model: Any,
     model_config: Any,
@@ -1164,6 +1185,7 @@ def compose(
     draft_model: Any = None,
     facts: Any = None,
     snapshot: Optional[Mapping[str, str]] = None,
+    comm_mapping: Any = None,
 ) -> Plan:
     """The plan this model is built with: its composition's lever table, or ``NO_PATHS``.
 
@@ -1183,7 +1205,10 @@ def compose(
        returns the same plan or raises the same error.
 
     The lever table is logged once, on TP rank 0. ``snapshot`` stands in for the
-    process's environment snapshot (``levers.environment``).
+    process's environment snapshot (``levers.environment``). ``comm_mapping`` (None for
+    TEP: ``model_config.mapping``) is the mapping every fact above is read off -- the
+    composition key, its topology, the preconditions, the lever deployment and the TP
+    agreement -- the hybrid target's group view (``with_comm_mapping``).
 
     Raises:
         ValueError: under ``modeling_v2="require"`` when the deployment has no
@@ -1192,6 +1217,8 @@ def compose(
             arena or the lever environment (on every rank alike).
     """
     snapshot = _levers.environment() if snapshot is None else snapshot
+    if comm_mapping is not None:
+        model_config = with_comm_mapping(model_config, comm_mapping)
     served = composition(model_config, compositions, compute_capability)
     mapping = getattr(model_config, "mapping", None)
     if served is None:

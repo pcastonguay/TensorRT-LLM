@@ -26,6 +26,50 @@ from .ops.allreduce import post_attn_hop as _hop
 from .ops.allreduce import post_attn_hop_wide as _wide
 
 
+def comm_mapping(model: MuseSparkOpenModel):
+    """The mapping every install of this module agrees over and builds its transports on.
+
+    ``model._comm_mapping`` when a shell set one (the hybrid target's group view: a TP4
+    mapping over the rank's attention-DP group), else ``model.layers[0].mapping`` -- the
+    TEP shell never sets it, so TEP reads the same object as before.
+    """
+    override = model.__dict__.get("_comm_mapping")
+    return override if override is not None else model.layers[0].mapping
+
+
+def _comm_tp(model: MuseSparkOpenModel) -> Optional[int]:
+    """The TP size of the shell's ``_comm_mapping``, or None without one (TEP)."""
+    override = model.__dict__.get("_comm_mapping")
+    return None if override is None else int(override.tp_size)
+
+
+def _join_groups(model: MuseSparkOpenModel, hop_ranks) -> list:
+    """B2: the attentions of ``model`` that split their heads over attention-DP groups.
+
+    The fused hop reduces the o_proj partial itself, so ``DecodeTarget`` hands those layers
+    ``AllReduceParams(enable_allreduce=False)``, which the built-in ``Attention`` refuses
+    under groups unless the attention carries ``_group_join``. Returns the grouped
+    attentions after checking that the hop's ranks are every one's o_proj group; empty
+    for a model without groups (TEP), which then changes nothing.
+
+    Raises:
+        ValueError: when a grouped o_proj reduces over other ranks than the hop's.
+    """
+    grouped = [
+        layer.self_attn for layer in model.layers if getattr(layer.self_attn, "_adp_grouped", False)
+    ]
+    hop_ranks = [int(rank) for rank in hop_ranks]
+    for attention in grouped:
+        o_ranks = [int(rank) for rank in attention.o_proj.mapping.tp_group]
+        if o_ranks != hop_ranks:
+            raise ValueError(
+                f"[musespark_open] post_attention_hop: layer {attention.layer_idx}'s o_proj reduces "
+                f"over ranks {o_ranks}, the hop over {hop_ranks}; the hop would join another group's "
+                "partial sums"
+            )
+    return grouped
+
+
 def _refuse_unfused_sites(layer_kwargs: dict, plan: "_dispatch.Plan") -> None:
     """Refuse a fast path whose unpool site ``projection_gathers.install`` kept on the built-in path.
 
@@ -668,6 +712,8 @@ def _build_post_attn_hop(
             "[musespark_open] post_attention_hop: post_attn_hop cannot replace the hop of "
             + " | ".join(refused)
         )
+    # B2 (attention-DP groups only): checked before anything is built.
+    grouped = _join_groups(model, comm_mapping(model).tp_group)
     variants = sorted(
         {
             (
@@ -679,7 +725,7 @@ def _build_post_attn_hop(
         }
     )
     workspace = _hop.shared_workspace(
-        model.layers[0].mapping,
+        comm_mapping(model),
         variants=variants,
         early_trigger=early_trigger,
         stale_poll=stale_poll,
@@ -688,6 +734,9 @@ def _build_post_attn_hop(
         MuseSparkOpenTepPostAttnJoin.adopt(layer.add_attn, layer.self_attn.o_proj.all_reduce)
         for layer in model.layers
     )
+    for attention in grouped:
+        # The hop joins this attention's unreduced o_proj partial over the same ranks.
+        attention._group_join = True
     _hop.log_once_enabled(
         len(model.layers),
         workspace.multicast,
@@ -724,7 +773,7 @@ def _build_wide_hop(
             for layer in model.layers
         }
     )
-    mapping = model.layers[0].mapping
+    mapping = comm_mapping(model)
     # The TP8 hop levers (multicast, early launch, the direct publication) serve 8-rank groups; a
     # TP4 group runs the stock wide hop.
     tep8 = mapping.tp_size == _hop.MAX_RANKS
@@ -833,7 +882,7 @@ def _build_direct_publish(
         dispatchers.append(dispatcher)
         producer_families = families
     refusal = _tp_agreement.agreed_refusal(
-        layers[0].mapping,
+        comm_mapping(model),
         "[musespark_open] attention_output_into_hop cannot publish o_proj directly: "
         + " | ".join(reasons)
         if reasons
@@ -857,7 +906,7 @@ def _build_direct_publish(
         }
     )
     workspace = _hop.shared_direct_workspace(
-        layers[0].mapping, variants=variants, early_trigger=early_trigger
+        comm_mapping(model), variants=variants, early_trigger=early_trigger
     )
     # The dense GEMM prefetch of the pool weight, forked after o_proj and joined by the pool GEMM
     # on its side stream, outlasts the shorter consumer hop and then gates the pool GEMM:
@@ -986,6 +1035,7 @@ def adopt_model(
         dense_gemm_plan = dense_gemms.install(
             model,
             prefetch=plan.enabled("dense_gemm_prefetch"),
+            tp=_comm_tp(model),
         )
     norm_gate_trigger = None
     early_release_on = plan.enabled("boundary_early_release")
@@ -1051,11 +1101,11 @@ def adopt_model(
         from .kernels.full_attention_split_kv import attention as split_kv_attention
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: split_kv_attention.install(model)
+            comm_mapping(model), lambda: split_kv_attention.install(model)
         )
         # The split-KV layers launch the kernel's spill-free build; agreed like the install.
         _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: split_kv_attention.install_spill_free(model)
+            comm_mapping(model), lambda: split_kv_attention.install_spill_free(model)
         )
     if plan.enabled("full_attention_prep_fold"):
         # After split-KV: the prep fold's mixin goes in front of split-KV's on the
@@ -1063,7 +1113,7 @@ def adopt_model(
         from .kernels.full_attention_prep_fold import attention as prep_fold_attention
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: prep_fold_attention.install(model)
+            comm_mapping(model), lambda: prep_fold_attention.install(model)
         )
     decode_kv_splits = None
     if plan.enabled("decode_kv_splits"):
@@ -1073,7 +1123,7 @@ def adopt_model(
         from .kernels.decode_kv_splits import splits as _decode_kv_splits
 
         decode_kv_splits = _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: _decode_kv_splits.install(model)
+            comm_mapping(model), lambda: _decode_kv_splits.install(model)
         )
     if plan.enabled("multi_request_split_kv"):
         # After every other attention re-class but multi_request_prep_append's: its mixin
@@ -1082,7 +1132,7 @@ def adopt_model(
         from .kernels.multi_request_split_kv import attention as multi_request_attention
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping,
+            comm_mapping(model),
             lambda: multi_request_attention.install(
                 model, sliding=multi_request_attention.SLIDING_LAYERS
             ),
@@ -1096,7 +1146,7 @@ def adopt_model(
 
         min_seqs = multi_request_append.MIN_SEQS
         _tp_agreement.agreed_install(
-            model.layers[0].mapping,
+            comm_mapping(model),
             lambda: multi_request_append.install(model, min_seqs),
         )
     if decode_kv_splits is not None:
@@ -1148,7 +1198,7 @@ def adopt_model(
         from .kernels.router_gemm import router as _router_gemm
 
         router_gemm = _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: _router_gemm.install(model)
+            comm_mapping(model), lambda: _router_gemm.install(model)
         )
     # The capture layers whose boundary writes the DFlash capture (capture_fold): no
     # plain capture copy follows their boundary, so boundary_early_release converts
@@ -1200,7 +1250,7 @@ def adopt_model(
         from .kernels.next_qkv_prefetch import prefetch as _qkv_prefetch
 
         qkv_prefetch = _tp_agreement.agreed_install(
-            model.layers[0].mapping,
+            comm_mapping(model),
             lambda: _qkv_prefetch.install(model, dense_gemm_plan),
         )
     unpool_direct = None
@@ -1211,7 +1261,7 @@ def adopt_model(
         from .kernels.unpool_into_boundary import boundary as _unpool_direct
 
         unpool_direct = _unpool_direct.install(
-            model, dense_gemm_plan, layer_kwargs, capture_folded, mapping=model.layers[0].mapping
+            model, dense_gemm_plan, layer_kwargs, capture_folded, mapping=comm_mapping(model)
         )
     pool_direct = None
     if plan.enabled("pool_into_route"):
@@ -1222,7 +1272,7 @@ def adopt_model(
         # install_loaded_features.
         from .kernels.pool_into_route import route as _pool_direct
 
-        pool_direct = _pool_direct.install(model, dense_gemm_plan, mapping=model.layers[0].mapping)
+        pool_direct = _pool_direct.install(model, dense_gemm_plan, mapping=comm_mapping(model))
     # finalize_transport replaces only the object every MoE layer calls its fused
     # finalize on, whatever class the MoE has.
     finalize_transport = None
@@ -1241,7 +1291,7 @@ def adopt_model(
         from .kernels.wide_moe_allreduce import allreduce as _wide_moe_allreduce
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: _wide_moe_allreduce.check(model)
+            comm_mapping(model), lambda: _wide_moe_allreduce.check(model)
         )
         wide_moe_allreduce = _wide_moe_allreduce.install(model)
     finalize_two_shot = None
@@ -1253,7 +1303,7 @@ def adopt_model(
         from .kernels.finalize_two_shot import install as _finalize_two_shot
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping,
+            comm_mapping(model),
             lambda: _raise_refusal(_finalize_two_shot.refusal(model), "finalize_two_shot"),
         )
         finalize_two_shot = _finalize_two_shot.install(model)
@@ -1275,7 +1325,7 @@ def adopt_model(
         from .kernels.wide_projection_gathers import gathers as _wide_projections
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: _wide_projections.check(model, dense_gemm_plan)
+            comm_mapping(model), lambda: _wide_projections.check(model, dense_gemm_plan)
         )
         wide_projections = _wide_projections.install(model, dense_gemm_plan)
     published_projections = None
@@ -1286,7 +1336,7 @@ def adopt_model(
         from .kernels.projection_publish import publish as _projection_publish
 
         _tp_agreement.agreed_install(
-            model.layers[0].mapping, lambda: _projection_publish.check(model, layer_kwargs)
+            comm_mapping(model), lambda: _projection_publish.check(model, layer_kwargs)
         )
         published_projections = _projection_publish.install(model)
     batch_dense_gemms = None

@@ -115,6 +115,19 @@ def _hybrid(m: Any) -> bool:
     return _hybrid_attn_tp(m) > 1
 
 
+#: The hybrid target's refusal when its switch is unset (``engagement.refusal``).
+_HYB_OPT_IN = "the hybrid target is opt-in (TRTLLM_MSO_ENABLE_HYB=1)"
+
+
+def _hybrid_refusal(m: Any, compute_capability: Tuple[int, int], shape_matches: bool) -> Optional[str]:
+    """None when the hybrid target serves this grouped deployment, else why not (``engagement.refusal``):
+    opted in (``TRTLLM_MSO_ENABLE_HYB=1``, ``TRTLLM_MSO_DISABLE_HYB=1`` wins), sm103 or sm107 (with
+    ``MUSESPARK_OPEN_SM107_FUSED_KERNELS=1``), the MSO shape, groups of 4 ranks, 1, 2 or 4 groups, DPxTP4-EP(4G)."""
+    from .muse_spark_open_816b_a42b_nvfp4__sm_103__hyb.engagement import refusal
+
+    return refusal(m, compute_capability, shape_matches)
+
+
 def _dep_routed() -> bool:
     """Whether the DEP target takes its topology. Off by default: ``TRTLLM_MSO_ENABLE_DEP=1`` opts in, and
     ``TRTLLM_MSO_DISABLE_DEP=1`` keeps the built-in model even then."""
@@ -163,14 +176,27 @@ def route(
     capability = tuple(compute_capability)
     served = capability in (_SM103, _SM107) and shape == _SHAPE and _tep(mapping)
     if not served:
-        # Attention-DP groups (DPxTPy): no target yet; the built-in implementation serves
-        # them. Decided before the DEP test below, which the same mapping would pass.
+        # Attention-DP groups (DPxTPy): the hybrid target when it is opted in
+        # (TRTLLM_MSO_ENABLE_HYB=1) and serves the deployment (``_hybrid_refusal``), else the
+        # built-in implementation. Decided before the DEP test below, which the same mapping
+        # would pass.
         if _hybrid(mapping):
+            why = _hybrid_refusal(mapping, compute_capability, shape == _SHAPE)
+            if why is None:
+                # fmt: off
+                # isort: off
+                from .muse_spark_open_816b_a42b_nvfp4__sm_103__hyb.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb
+                # isort: on
+                # fmt: on
+
+                return ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb
+            # Opted out (the default): the same refusal as before the hybrid target existed.
+            detail = "" if why == _HYB_OPT_IN else f" (the hybrid target declines: {why})"
             raise NoTarget(
                 f"attention-DP groups of {_hybrid_attn_tp(mapping)} ranks (TRTLLM_ADPTP_ATTN_TP) over "
                 f"ws={mapping.world_size} tp={mapping.tp_size} moe_ep={mapping.moe_ep_size}: no "
                 "musespark_open target serves grouped attention DP yet; the built-in MuseSparkOpen "
-                "implementation runs it"
+                f"implementation runs it{detail}"
             )
 
         # The generation worker on sm107 with attention DP over every rank and the experts
@@ -195,6 +221,8 @@ def route(
             "any size (moe_tp 1, pp 1, cp 1, no attention DP), and on sm107 attention DP over 4, "
             "8, 16 or 32 ranks with the experts over all of them (DEP, opt-in with "
             "TRTLLM_MSO_ENABLE_DEP=1)"
+            "; attention-DP groups of 4 ranks (TRTLLM_ADPTP_ATTN_TP=4, 1, 2 or 4 groups) on sm103 or "
+            "sm107 go to the hybrid target when opted in (TRTLLM_MSO_ENABLE_HYB=1)"
         )
 
     # One line per target, and at this depth, on purpose: the claims suite reads the

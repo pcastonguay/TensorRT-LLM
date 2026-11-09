@@ -830,6 +830,7 @@ def install(
     prefetch: bool,
     kernels: Optional[Mapping[str, Tuple[str, ...]]] = None,
     wide: bool = False,
+    tp: Optional[int] = None,
 ) -> DenseGemmPlan:
     """Route every layer's four projections through ``dense_gemm``; return the shared plan.
 
@@ -857,7 +858,12 @@ def install(
         )
     capability = device_capability()
     sharded = sharded_projections(model)
-    tp_size = int(model.layers[0].feed_forward.mapping.tp_size)
+    tp_size = int(tp) if tp is not None else int(model.layers[0].feed_forward.mapping.tp_size)
+    if tp is not None and sharded:
+        raise ValueError(
+            f"[musespark_open] dense_gemms: tp={tp} is given for replicated pooler/unpooler weights "
+            "(attention DP), but the built-in model shards them"
+        )
     kernels = default_kernels(tp_size, sharded, capability) if kernels is None else dict(kernels)
     if prefetch and not sharded:
         raise ValueError(

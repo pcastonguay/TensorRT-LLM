@@ -1229,8 +1229,11 @@ class Attention(nn.Module):
         if output_projection is not None:
             return output_projection(attn_output)
 
+        # ``_group_join`` (B2): set only by a fused post-attention hop install that checked its ranks are this
+        # o_proj's group; that hop reduces the partial itself (modeling_v2 MSO hybrid target).
         if (getattr(self, "_adp_grouped", False) and all_reduce_params is not None
-                and not all_reduce_params.enable_allreduce):
+                and not all_reduce_params.enable_allreduce
+                and not getattr(self, "_group_join", False)):
             raise RuntimeError(
                 f"{adp_groups.ENV}: layer {self.layer_idx} disabled the attention output all-reduce, but under "
                 f"attention-DP groups the heads are split over the group (partial sums would be returned)")
