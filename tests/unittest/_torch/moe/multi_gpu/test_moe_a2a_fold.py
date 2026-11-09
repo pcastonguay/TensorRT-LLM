@@ -5,7 +5,8 @@
 Two fresh 4-rank MPI pools run the same sequence of dispatch + combine rounds, one with the fold off and one with it
 on (the switch is read once per process, so each pool sets it before its first op). Every received payload buffer
 (full [ep, max_tokens, ...] views, incl. the sanitized expert ids) and every combine output must be torch.equal across
-the two pools. Rounds cover uneven / zero token counts, payload in and out of the workspace, the FP8 combine (prepare
+the two pools (received rows compared as a per-source set: the slot order is an atomicAdd ticket in both modes).
+Rounds cover uneven / zero token counts, payload in and out of the workspace, the FP8 combine (prepare
 kernel with payload work but no flag bump) and CUDA-graph replay. A profiled round checks the launches: fold on = no
 prepare-dispatch / prepare-combine / sanitize kernels; fold off = all three present.
 """
@@ -141,6 +142,28 @@ def run_rank(world, fold):
         raise RuntimeError(f"rank {rank}: {exc!r}\n{traceback.format_exc()}") from None
 
 
+def _counts(kind, i):
+    if kind == "round":
+        return ROUNDS[i][0]
+    return (4,) * WORLD if kind == "prof" else (GRAPH_TOKENS,) * WORLD
+
+
+def _canon(snap, n_all):
+    """Per source rank, the valid received rows (all payloads' bytes side by side) in sorted order.
+
+    The slot a token lands in on the receiver is an atomicAdd ticket (send_counters), i.e. run-to-run order is not
+    fixed in either mode; the set of rows (and every combine output, compared exactly) is.
+    """
+    out = []
+    for src in range(WORLD):
+        n = n_all[src]
+        rows = torch.cat([t[src, :n].contiguous().view(torch.uint8).reshape(n, -1) for t in snap], dim=1)
+        keys = [bytes(r.tolist()) for r in rows]
+        order = sorted(range(n), key=lambda k: keys[k])
+        out.append(rows[order] if n else rows)
+    return out
+
+
 def _pool(fold):
     with MPIPoolExecutor(max_workers=WORLD) as ex:
         return sorted(ex.map(run_rank, [WORLD] * WORLD, [fold] * WORLD), key=lambda o: o["rank"])
@@ -156,8 +179,12 @@ def test_fold_prepare_is_bitwise_the_unfolded_a2a():
         assert len(r_ref["res"]) == len(r_fold["res"]) == len(ROUNDS) + 1 + GRAPH_REPLAYS
         for (kind, i, snap_a, out_a), (kind_b, i_b, snap_b, out_b) in zip(r_ref["res"], r_fold["res"]):
             assert (kind, i) == (kind_b, i_b)
-            for j, (a, b) in enumerate(zip(snap_a, snap_b)):
-                assert torch.equal(a, b), f"rank {rank} {kind} {i}: recv payload {j} differs"
+            n_all = _counts(kind, i)
+            ca, cb = _canon(snap_a, n_all), _canon(snap_b, n_all)
+            for src in range(WORLD):
+                assert torch.equal(ca[src], cb[src]), f"rank {rank} {kind} {i}: rows from rank {src} differ"
+                # rows past the count: sanitized expert ids in both pools
+                assert (snap_a[1][src, n_all[src]:] == INVALID).all() and (snap_b[1][src, n_all[src]:] == INVALID).all()
             assert torch.equal(out_a, out_b), f"rank {rank} {kind} {i}: combine output differs"
             checked += 1
         # Sanitize semantics (both pools): rows past each source's count carry INVALID in every slot.
