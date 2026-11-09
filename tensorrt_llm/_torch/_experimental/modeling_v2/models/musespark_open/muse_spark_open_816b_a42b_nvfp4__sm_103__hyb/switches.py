@@ -54,6 +54,13 @@ EXPERT_PLACEMENT_FILE_ENV = "TRTLLM_MSO_HYB_EXPERT_PLACEMENT_FILE"
 HYB_VOCAB_HEAD = "HYB_VOCAB_HEAD"
 #: Every item this module reads.
 ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_EXPERT_PLACEMENT, HYB_VOCAB_HEAD})
+#: E2: the drafter's MLPs TP4 over the attention group instead of replicated (``drafter.py``; default off).
+HYB_DRAFTER_TP = "HYB_DRAFTER_TP"
+#: E2: the drafter's DFlash 2 block convolutions on the TEP fused kernel (``drafter.py``; bitwise; default off).
+HYB_DRAFTER_CONV = "HYB_DRAFTER_CONV"
+ITEMS: FrozenSet[str] = frozenset(
+    {HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_DRAFTER_TP, HYB_DRAFTER_CONV}
+)
 
 
 def is_set(name: str, value: str) -> bool:

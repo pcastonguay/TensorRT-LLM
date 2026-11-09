@@ -87,6 +87,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     device_compute_capability,
 )
 
+from . import drafter as _drafter
 from . import engagement as _engagement
 from . import group_view as _group_view
 from . import levers as _levers
@@ -394,6 +395,12 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         # The TEP shell's grandparent: the built-in hybrid model on the attention-DP mapping.
         MuseSparkOpenOmniForConditionalGeneration.__init__(self, model_config, *args, **kwargs)
         text_model = self.llm.model
+        # E2 HYB_DRAFTER_TP: before any weight is created or loaded (structural, so every rank installs or raises).
+        drafter_tp = 0
+        if _switches.enabled(_switches.HYB_DRAFTER_TP):
+            drafter_tp = _drafter.install_mlp_tp(
+                getattr(self.llm, "draft_model", None), world, _group_view.ATTN_TP
+            )
         mnnvl = _dispatch._mnnvl_o_proj_all_reduce(text_model, model_config)
         compositions = hyb_compositions(mnnvl)
         plan, error = self._compose(text_model, model_config, mode, compositions, capability, view)
@@ -419,7 +426,8 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
             f"{TAG} rank {world.rank}: {_group_view.describe(view)}; composition (sm{_dispatch.sm_of(capability)}, 4); "
             f"{plan.describe()}; MNNVL o_proj all-reduce {'on' if mnnvl else 'off'}; MoE built-in "
             f"(row slice + group all-gather), router overlap on {overlap} layers; S1b wide hop {wide}; "
-            f"S1d unpool_rows {rows}"
+            f"S1d unpool_rows {rows}; E2 drafter MLP TP{_group_view.ATTN_TP} on {drafter_tp} layers; E2 drafter "
+            f"block conv {'on' if _switches.enabled(_switches.HYB_DRAFTER_CONV) else 'off'}"
         )
         # E9: the built-in MUSESPARK_OPEN_SMALL_BF16X3_ROUTER (router 5b) serves the row slice's 9..128-row router
         # calls; logged only when on, so the default log is unchanged.
@@ -489,6 +497,23 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
                 moe._ep_prepare_overlap = True
                 armed += 1
         return armed
+
+    def _install_draft_features(self) -> None:
+        """The TEP drafter installs of the plan (none in S0/S1), then E2 ``HYB_DRAFTER_CONV`` once the drafter loads.
+
+        Called from every load hook (``load_draft_weights``, ``post_load_weights``, ``cache_derived_state``); the
+        install is idempotent and logs once.
+        """
+        super()._install_draft_features()
+        if not _switches.enabled(_switches.HYB_DRAFTER_CONV):
+            return
+        draft_model = getattr(self.llm, "draft_model", None)
+        if draft_model is None or getattr(draft_model, "attention_convs", None) is None:
+            return  # the DFlash 2 modules arrive with the drafter's checkpoint
+        if getattr(self, "_hyb_drafter_conv", 0):
+            return
+        self._hyb_drafter_conv = _drafter.install_block_conv(draft_model)
+        logger.info(f"{TAG} E2 drafter block conv: {self._hyb_drafter_conv} convolutions on the fused kernel")
 
     def load_weights(self, weights, weight_mapper=None):
         """The built-in load, then the S0 plan's load-time checks (no expert or embedding lever is served in S0)."""
