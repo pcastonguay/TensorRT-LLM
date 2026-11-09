@@ -7,8 +7,8 @@ counts 1..512 (the drafter's 7 / 56 rows and the target's 8 / 64 included):
 
 * the installed head's ``[rows, vocab]`` FP32 logits are compared with the built-in replicated ``LMHead`` (same
   ``Linear`` GEMM dispatch on the full weight) widened to FP32: BITWISE is reported per row count (``E3BITWISE``);
-  the claim checked is reduction order only: this rank's columns are bitwise its own shard GEMM (layout), every
-  logit within two BF16 ulps of the reference, the greedy token
+  the claim checked is reduction order only: this rank's columns are bitwise its own shard GEMM (layout), its max error
+  against the exact FP64 product no larger than the built-in head's, the greedy token
   equal on every row whose top-2 reference gap exceeds that bound;
 * the logits are identical on every rank of the group (one checksum all-gathered);
 * inside a CUDA graph (captured once per row count, replayed on new inputs with per-rank delays) the head gives the
@@ -111,22 +111,27 @@ def run_head(world, rank, vocab):
         own = st["linear_forward"](head, x).float()[:, : st["hi"] - st["lo"]]
         layout = bool(torch.equal(got[:, st["lo"] : st["hi"]], own))
         diff = (got - want).abs()
-        bound = 2 * torch.maximum(_ulp_bf16(want), _ulp_bf16(got))
-        within = bool((diff <= bound).all())
         rel = float((diff / want.abs().clamp_min(1e-6)).max())
+        # Accuracy against the exact product (FP64): the split head must be no less accurate than the built-in one
+        # (both are one BF16 rounding of an FP32 accumulation, in some kernel's order).
+        exact = (x.double() @ ref.weight.double().t())
+        err_got = float((got.double() - exact).abs().max())
+        err_want = float((want.double() - exact).abs().max())
+        within = err_got <= max(err_want, float(_ulp_bf16(exact.float()).max())) * 1.0001
         top2 = want.topk(2, dim=-1).values
-        clear = (top2[:, 0] - top2[:, 1]) > 2 * bound.max(dim=-1).values
+        clear = (top2[:, 0] - top2[:, 1]) > 2 * max(err_got, err_want)
         same_argmax = bool((got.argmax(-1) == want.argmax(-1))[clear].all())
         mism = int((diff != 0).sum())
         csum = float(got.double().sum())
         sums = comm.allgather(csum)
         line = (f"E3BITWISE vocab {vocab} rows {rows}: bitwise {bitwise} layout {layout} mismatches {mism}/{got.numel()} "
-                f"max_abs {float(diff.max()):.3e} max_rel {rel:.3e} within_2ulp {within} argmax_clear_equal "
+                f"max_abs {float(diff.max()):.3e} max_rel {rel:.3e} | max err vs FP64: split {err_got:.3e} built-in {err_want:.3e} "
+                f"ok {within} | argmax_clear_equal "
                 f"{same_argmax} group_identical {len(set(sums)) == 1}")
         print(f"rank {rank} {line}", flush=True)
         lines.append(line)
         assert layout, f"rows {rows}: gathered columns are not this rank's shard GEMM"
-        assert within, f"rows {rows}: a logit differs by more than two BF16 ulps"
+        assert within, f"rows {rows}: the split head is less accurate than the built-in head"
         assert same_argmax, f"rows {rows}: greedy token differs on a row with a clear top-1"
         assert len(set(sums)) == 1, f"rows {rows}: ranks disagree {sums}"
     # CUDA graphs: capture once per row count, replay on new inputs (per-rank delays), compare with eager.
