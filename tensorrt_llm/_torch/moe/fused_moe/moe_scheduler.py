@@ -439,7 +439,17 @@ class ExternalCommMoEScheduler(MoEScheduler):
                         f"{token_final_scales.dtype}. Casting would widen a value "
                         "that already lost precision."
                     )
-                token_final_scales = token_final_scales.to(scales_dtype)
+                # A routing method may hand the narrower copy along, made by the same kernel with the
+                # cast's rounding (``_mso_scales_bf16``, MSO hyb-glue); otherwise cast as before.
+                twin = getattr(token_final_scales, "_mso_scales_bf16", None)
+                if (
+                    twin is not None
+                    and twin.dtype == scales_dtype
+                    and twin.shape == token_final_scales.shape
+                ):
+                    token_final_scales = twin
+                else:
+                    token_final_scales = token_final_scales.to(scales_dtype)
 
             # apply_router_weight_on_input: fuse top-k weight onto x
             if moe.apply_router_weight_on_input:

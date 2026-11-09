@@ -304,7 +304,9 @@ def _post_expert_norm_combine_kernel(
     # zeros even if ``eps`` were ever zero, where ``rsqrt(0)`` would otherwise
     # turn the zeroed row into a NaN.
     acc = tl.sum(tl.where(local[:, None], normed * weights[:, None], 0.0), axis=0)
-    tl.store(out_ptr + token * HIDDEN + hoff, acc, mask=in_row)
+    # ``out`` is FP32, or BF16 under hyb-glue (``out_dtype``): one round-to-nearest-even rounding, the same bits
+    # ``.to(torch.bfloat16)`` of the FP32 output gives.
+    tl.store(out_ptr + token * HIDDEN + hoff, acc.to(out_ptr.dtype.element_ty), mask=in_row)
 
 
 # Threads per program. Measured, not reasoned: at the checkpoint's width eight
@@ -355,8 +357,9 @@ def _fused_post_expert_norm_combine(
     top_k: int,
     hidden_size: int,
     num_warps: int = _FINALIZE_NUM_WARPS,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    out = torch.empty((num_tokens, hidden_size), dtype=torch.float32, device=gemm2_output.device)
+    out = torch.empty((num_tokens, hidden_size), dtype=out_dtype, device=gemm2_output.device)
     _post_expert_norm_combine_kernel[(num_tokens,)](
         out,
         gemm2_output,
@@ -476,8 +479,13 @@ def post_expert_norm_combine(
     hidden_size: int,
     num_warps: int = _FINALIZE_NUM_WARPS,
     sparse_slots: bool = False,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Weight-first RMSNorm each selected expert output, then combine, in FP32.
+
+    ``out_dtype`` (hyb-glue, default None = FP32): the fused tile kernel stores its FP32 sum rounded to this dtype
+    (round-to-nearest-even, the bits a ``.to(out_dtype)`` of the FP32 result gives), saving the caller's cast kernel.
+    The other paths ignore it and return FP32 (their callers cast as before).
 
     This is the step the fused kernel's own finalize cannot do: RMSNorm is
     nonlinear, so normalizing after the top-k sum is a different function.
@@ -532,6 +540,7 @@ def post_expert_norm_combine(
             top_k=top_k,
             hidden_size=hidden_size,
             num_warps=num_warps,
+            out_dtype=torch.float32 if out_dtype is None else out_dtype,
         )
     normed, _ = post_expert_norm_rows(
         gemm2_output,
@@ -1150,6 +1159,8 @@ def _full_routing_kernel(
     eps,
     EXPERTS: tl.constexpr,
     TORCH_ORDER: tl.constexpr = False,
+    weights_bf16=None,
+    STORE_BF16: tl.constexpr = False,
 ):
     # The (255 - expert) tie-break key below underflows past 256 experts; the
     # call site pins EXPERTS to 256, and this keeps the invariant explicit if
@@ -1183,12 +1194,18 @@ def _full_routing_kernel(
         normalized = tl.div_rn(picked, tl.sum(picked, axis=0) + eps)
         tl.store(selected + row * 8 + slots, selected_ids)
         tl.store(weights + row * 8 + slots, normalized)
+        if STORE_BF16:
+            tl.store(weights_bf16 + row * 8 + slots, normalized.to(tl.bfloat16))
     else:
         picked = tl.gather(scores, ids, axis=0)
         picked = tl.where(expert < 8, picked, 0.0)
         normalized = tl.div_rn(picked, tl.sum(picked, axis=0) + eps)
         tl.store(selected + row * 8 + expert, ids, expert < 8)
         tl.store(weights + row * 8 + expert, normalized, expert < 8)
+        if STORE_BF16:
+            # hyb-glue: the BF16 twin the TRTLLM-Gen backend asks for (round-to-nearest-even, the bits
+            # ``weights.to(torch.bfloat16)`` gives), so the MoE scheduler skips its cast kernel.
+            tl.store(weights_bf16 + row * 8 + expert, normalized.to(tl.bfloat16), expert < 8)
 
 
 @triton.jit
@@ -1336,6 +1353,13 @@ class MuseSparkOpenRoutingMethod(MiniMaxM2MoeRoutingMethod):
                 (router_logits.shape[0], 8), device=router_logits.device, dtype=torch.int32
             )
             weights = torch.empty_like(selected, dtype=torch.float32)
+            # hyb-glue (``_emit_bf16_scales``, set by the MSO hybrid target; default off): the same kernel also
+            # stores the weights' BF16 twin, attached as ``weights._mso_scales_bf16`` for the MoE scheduler.
+            twin = (
+                torch.empty_like(selected, dtype=torch.bfloat16)
+                if getattr(self, "_emit_bf16_scales", False)
+                else None
+            )
             _full_routing_kernel[(router_logits.shape[0],)](
                 router_logits,
                 bias,
@@ -1344,8 +1368,12 @@ class MuseSparkOpenRoutingMethod(MiniMaxM2MoeRoutingMethod):
                 self.renorm_eps,
                 EXPERTS=256,
                 TORCH_ORDER=self._full_routing_torch_order and router_logits.shape[0] > 128,
+                weights_bf16=twin,
+                STORE_BF16=twin is not None,
                 num_warps=1 if router_logits.shape[0] >= 512 else 4,
             )
+            if twin is not None:
+                weights._mso_scales_bf16 = twin
             self._routing_memo = (router_logits, version, selected, weights)
             return self._routing_memo[2], weights
         scores, scores_with_bias = self.get_scores(router_logits, self.e_score_correction_bias)
@@ -2714,6 +2742,12 @@ class MuseSparkOpenMoE(nn.Module):
             sparse_slots=(
                 getattr(self, "_large_finalize_sparse", False)
                 and num_tokens >= _SPARSE_FINALIZE_MIN_TOKENS
+            ),
+            # hyb-glue (``_finalize_out_dtype``, set by the MSO hybrid target; None = FP32 as before): the
+            # finalize stores the activation dtype the scheduler casts to before the combine, so that cast is a
+            # no-op. Only the EP path (moe_tp_size == 1) takes it; the pure-TP finalize keeps FP32.
+            out_dtype=(
+                getattr(self, "_finalize_out_dtype", None) if self.mapping.moe_tp_size == 1 else None
             ),
         )
 
