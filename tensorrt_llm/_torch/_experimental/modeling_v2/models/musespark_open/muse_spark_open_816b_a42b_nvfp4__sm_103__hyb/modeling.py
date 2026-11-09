@@ -89,6 +89,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 
 from . import drafter as _drafter
 from . import engagement as _engagement
+from . import glue as _glue
 from . import group_view as _group_view
 from . import levers as _levers
 from . import switches as _switches
@@ -112,6 +113,11 @@ def s1_levers() -> frozenset:
 def unpool_rows_on() -> bool:
     """S1d (``moe.py``) is switched on: default on, ``TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS=1`` turns it off."""
     return not _switches.disabled(_switches.HYB_UNPOOL_ROWS)
+
+
+def finalize_into_combine_on() -> bool:
+    """E5 (``finalize_combine.py``) is switched on: default off, ``TRTLLM_MSO_ENABLE_HYB_FINALIZE_INTO_COMBINE=1``."""
+    return _switches.enabled(_switches.HYB_FINALIZE_INTO_COMBINE)
 
 
 def vocab_head_on() -> bool:
@@ -234,7 +240,18 @@ def build_wide_hop_at_load(wide_hop, world_mapping, free_bytes=None) -> str:
     return f"{_wide.WIDE_MAX_ROWS}-row transport built at load"
 
 
-def install_stages(text_model, plan, capability, world_mapping, view, rows_on: bool, adopt=None, rows_install=None):
+def install_stages(
+    text_model,
+    plan,
+    capability,
+    world_mapping,
+    view,
+    rows_on: bool,
+    adopt=None,
+    rows_install=None,
+    fic_on: bool = False,
+    fic_install=None,
+):
     """Everything the shell installs after the plan agreement, in stages agreed over the world (review F4).
 
     1. ``adopt`` (default ``MuseSparkOpenTepModelingV2.adopt``): the plan's layer installs, every collective over the
@@ -242,11 +259,13 @@ def install_stages(text_model, plan, capability, world_mapping, view, rows_on: b
     2. S1b (when the plan built a ``_wide_hop``): ``build_wide_hop_at_load``.
     3. S1d (``rows_on``): ``rows_install(text_model, view)`` (default ``moe.install``), kept as
        ``text_model._hyb_rows_unpool``.
+    3b. E5 (``fic_on``): ``fic_install(text_model)`` (default ``finalize_combine.install``), the finalize stored into the
+       one-sided combine's workspace; kept as ``text_model._hyb_fic``.
     4. The hybrid's prefill / decode targets (after every install they read).
 
-    Each of stages 1-3 runs inside a ``try`` whose outcome ``_agree_stage`` agrees over the world, so every rank
+    Each of stages 1-3b runs inside a ``try`` whose outcome ``_agree_stage`` agrees over the world, so every rank
     reaches the same agreements in the same order: a stage that raised on one group raises on every rank there.
-    Returns ``(wide, rows)``: what S1b and S1d did, for the engagement log.
+    Returns ``(wide, rows)``: what S1b and S1d did, for the engagement log (E5's outcome is ``text_model._hyb_fic``).
 
     Raises:
         ValueError: on every rank, when a stage raised on some rank (or a target's invariant fails).
@@ -283,6 +302,18 @@ def install_stages(text_model, plan, capability, world_mapping, view, rows_on: b
         except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
             failure = exc
         _agree_stage(world_mapping, "unpool_rows (S1d row-slice unpool transport)", failure)
+    text_model._hyb_fic = "off"
+    if fic_on and adopted:
+        if fic_install is None:
+            from . import finalize_combine as _fic
+
+            fic_install = _fic.install
+        failure = None
+        try:
+            text_model._hyb_fic = fic_install(text_model)
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
+            failure = exc
+        _agree_stage(world_mapping, "finalize_into_combine (E5)", failure)
     if adopted:
         # The hybrid's targets: the TEP ones with the group-mode invariants checked (B3, row 19).
         text_model._prefill = PrefillTarget(text_model, _dispatch.sm_of(capability))
@@ -416,18 +447,20 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         # plan agreement); every workspace the installs below build on the view takes a duplicate of it, so they
         # run no world-wide collective.
         _group_view.prime_workspace_comm(view)
-        wide, rows = install_stages(text_model, plan, capability, world, view, rows_on)
+        fic_on = finalize_into_combine_on() and plan is not _dispatch.NO_PATHS
+        wide, rows = install_stages(text_model, plan, capability, world, view, rows_on, fic_on=fic_on)
         if plan.levers is not None:
             text_model._arena_check = _arena_check(
                 getattr(self.llm, "spec_worker", None), plan.levers.deployment.arena
             )
         overlap = self._arm_router_overlap(text_model)
+        glue = _glue.arm(text_model)
         logger.info(
             f"{TAG} rank {world.rank}: {_group_view.describe(view)}; composition (sm{_dispatch.sm_of(capability)}, 4); "
             f"{plan.describe()}; MNNVL o_proj all-reduce {'on' if mnnvl else 'off'}; MoE built-in "
             f"(row slice + group all-gather), router overlap on {overlap} layers; S1b wide hop {wide}; "
             f"S1d unpool_rows {rows}; E2 drafter MLP TP{_group_view.ATTN_TP} on {drafter_tp} layers; E2 drafter "
-            f"block conv {'on' if _switches.enabled(_switches.HYB_DRAFTER_CONV) else 'off'}"
+            f"block conv {'on' if _switches.enabled(_switches.HYB_DRAFTER_CONV) else 'off'}; glue {glue}"
         )
         # E9: the built-in MUSESPARK_OPEN_SMALL_BF16X3_ROUTER (router 5b) serves the row slice's 9..128-row router
         # calls; logged only when on, so the default log is unchanged.
@@ -440,6 +473,8 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
             logger.info(
                 f"{TAG} rank {world.rank}: router_bf16x3_small({bf16x3} MoE layers, NUMERIC) on the row slice"
             )
+        if fic_on:
+            logger.info(f"{TAG} finalize_into_combine: {text_model._hyb_fic} (E5, rank {world.rank})")
 
     def _compose(self, text_model, model_config, mode, compositions, capability, view):
         """``dispatch.compose`` on the group view over the S0 compositions: (plan, None) or (NO_PATHS, error)."""
@@ -505,6 +540,7 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         install is idempotent and logs once.
         """
         super()._install_draft_features()
+        self._install_draft_topk()
         if not _switches.enabled(_switches.HYB_DRAFTER_CONV):
             return
         draft_model = getattr(self.llm, "draft_model", None)
@@ -529,6 +565,17 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         vocabulary (``vocab_head.install``); the drafter borrows the same module. The outcome is agreed over the world
         (a refusal on any rank raises on every rank). Returns what happened, for the log."""
         if not vocab_head_on():
+            needs = [
+                item
+                for item in (_switches.HYB_SPLIT_SAMPLER, _switches.HYB_DRAFT_TOPK)
+                if _switches.enabled(item)
+            ]
+            if needs:
+                # Structural (switches are read once per process): every rank raises alike.
+                raise ValueError(
+                    f"{TAG} {', '.join('TRTLLM_MSO_ENABLE_' + n for n in needs)} need(s) "
+                    f"TRTLLM_MSO_ENABLE_{_switches.HYB_VOCAB_HEAD}=1 (the E3 group vocabulary head)"
+                )
             return "off"
         from . import vocab_head as _vocab_head
 
@@ -540,4 +587,44 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
             failure = exc
         _agree_stage(self._hyb_world, "vocab_head (E3 group vocabulary head)", failure)
         logger.info(f"{TAG} rank {self._hyb_world.rank}: E3 {what}")
+        # Called through the class (the unit tests drive these hooks on a stand-in shell).
+        ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb._install_split_sampler(self)
+        ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb._install_draft_topk(self)
+        return what
+
+    def _install_split_sampler(self) -> str:
+        """hyb3-draft D2 (``TRTLLM_MSO_ENABLE_HYB_SPLIT_SAMPLER=1``, default off, needs E3): the target's verify
+        sampler on the gathered BF16 row with the soft cap in registers (``split_head.install``). Collective over the
+        group (library load), then the outcome agreed over the world."""
+        if not _switches.enabled(_switches.HYB_SPLIT_SAMPLER):
+            return "off"
+        from . import split_head as _split_head
+
+        failure: Optional[BaseException] = None
+        what = "off"
+        try:
+            what = _split_head.install(self.llm, self._group_view)
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
+            failure = exc
+        _agree_stage(self._hyb_world, "split_sampler (hyb3-draft D2)", failure)
+        logger.info(f"{TAG} rank {self._hyb_world.rank}: D2 {what}")
+        return what
+
+    def _install_draft_topk(self) -> str:
+        """hyb3-draft D1 (``TRTLLM_MSO_ENABLE_HYB_DRAFT_TOPK=1``, default off, needs E3): the drafter's head, cap and
+        candidate top-k on the vocabulary shard (``draft_head.install``). Waits (returns "pending") until both the E3
+        head and the drafter's candidate selector exist; called from every load hook. Rank-local (no collective):
+        the refusal is structural, so every rank raises alike."""
+        if not _switches.enabled(_switches.HYB_DRAFT_TOPK) or getattr(self, "_hyb_draft_topk", None):
+            return getattr(self, "_hyb_draft_topk", None) or "off"
+        from . import draft_head as _draft_head
+        from . import vocab_head as _vocab_head
+
+        draft_model = getattr(self.llm, "draft_model", None)
+        lm_head = getattr(self.llm, "lm_head", None)
+        if getattr(lm_head, _vocab_head.MARK, None) is None or getattr(draft_model, "candidate_selector", None) is None:
+            return "pending"
+        what = _draft_head.install(getattr(self.llm, "spec_worker", None), draft_model, lm_head)
+        self._hyb_draft_topk = what
+        logger.info(f"{TAG} rank {self._hyb_world.rank}: D1 {what}")
         return what

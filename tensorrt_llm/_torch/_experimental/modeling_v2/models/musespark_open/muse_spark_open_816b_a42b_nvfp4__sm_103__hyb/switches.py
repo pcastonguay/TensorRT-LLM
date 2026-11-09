@@ -45,21 +45,56 @@ HYB_WIDE_HOP = "HYB_WIDE_HOP"
 #: S1d: the per-layer MoE group all-gather folded into the post-FFN boundary (row-slice unpool transport; default on
 #: inside this target).
 HYB_UNPOOL_ROWS = "HYB_UNPOOL_ROWS"
-#: hyb-skew: static EP placement at load (``expert_placement.py``; default off, needs ``EXPERT_PLACEMENT_FILE_ENV``).
-HYB_EXPERT_PLACEMENT = "HYB_EXPERT_PLACEMENT"
-#: The placement file of ``HYB_EXPERT_PLACEMENT`` (a value, not a switch; read only when the item is on).
-EXPERT_PLACEMENT_FILE_ENV = "TRTLLM_MSO_HYB_EXPERT_PLACEMENT_FILE"
-#: E3: the LM head split over the vocabulary across each group, logits all-gathered over the group (``vocab_head.py``;
-#: default off: ``TRTLLM_MSO_ENABLE_HYB_VOCAB_HEAD=1``).
-HYB_VOCAB_HEAD = "HYB_VOCAB_HEAD"
-#: Every item this module reads.
-ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_EXPERT_PLACEMENT, HYB_VOCAB_HEAD})
 #: E2: the drafter's MLPs TP4 over the attention group instead of replicated (``drafter.py``; default off).
 HYB_DRAFTER_TP = "HYB_DRAFTER_TP"
 #: E2: the drafter's DFlash 2 block convolutions on the TEP fused kernel (``drafter.py``; bitwise; default off).
 HYB_DRAFTER_CONV = "HYB_DRAFTER_CONV"
+#: hyb-skew: static EP placement at load (``expert_placement.py``; default off, needs ``EXPERT_PLACEMENT_FILE_ENV``).
+HYB_EXPERT_PLACEMENT = "HYB_EXPERT_PLACEMENT"
+#: The placement file of ``HYB_EXPERT_PLACEMENT`` (a value, not a switch; read only when the item is on).
+EXPERT_PLACEMENT_FILE_ENV = "TRTLLM_MSO_HYB_EXPERT_PLACEMENT_FILE"
+#: E5: the MoE finalize stores BF16 straight into the one-sided combine's workspace (``finalize_combine.py``; default
+#: off, bitwise).
+HYB_FINALIZE_INTO_COMBINE = "HYB_FINALIZE_INTO_COMBINE"
+#: E3: the LM head split over the vocabulary across each group, logits all-gathered over the group (``vocab_head.py``;
+#: default off: ``TRTLLM_MSO_ENABLE_HYB_VOCAB_HEAD=1``).
+HYB_VOCAB_HEAD = "HYB_VOCAB_HEAD"
+#: hyb-glue (default off): drop the per-layer glue kernels around the built-in EP MoE -- the finalize's FP32
+#: -> BF16 cast (``HYB_GLUE_FIN``), the routing scales' FP32 -> BF16 cast (``HYB_GLUE_SCALES``) and, under S1d, the
+#: unpool publish copy (``HYB_GLUE_UNPOOL``: the 9..32-row unpool runs flashinfer's split-K straight into the slot).
+#: ``TRTLLM_MSO_ENABLE_HYB_GLUE=1`` turns all three on; each piece's ``TRTLLM_MSO_DISABLE_<id>=1`` turns it off.
+HYB_GLUE = "HYB_GLUE"
+HYB_GLUE_FIN = "HYB_GLUE_FIN"
+HYB_GLUE_SCALES = "HYB_GLUE_SCALES"
+HYB_GLUE_UNPOOL = "HYB_GLUE_UNPOOL"
+#: hyb-glue: the 9..32-row replicated pool GEMM on flashinfer's split-K (``glue.POOL_WIDE_STEPS``).
+HYB_GLUE_POOL = "HYB_GLUE_POOL"
+#: hyb3-draft D1: the drafter's head, soft cap and candidate top-k on each rank's vocabulary shard, the (value, id)
+#: candidates merged over the group (``draft_head.py``; default off, needs ``HYB_VOCAB_HEAD``; bitwise).
+HYB_DRAFT_TOPK = "HYB_DRAFT_TOPK"
+#: hyb3-draft D2: the target's verify sampler on the gathered BF16 row, soft cap in registers (the TEP
+#: ``split_sampler`` on the group view, ``split_head.py``; default off, needs ``HYB_VOCAB_HEAD``; bitwise).
+HYB_SPLIT_SAMPLER = "HYB_SPLIT_SAMPLER"
+#: Every item this module reads.
 ITEMS: FrozenSet[str] = frozenset(
-    {HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_DRAFTER_TP, HYB_DRAFTER_CONV}
+    {
+        HYB,
+        HYB_ROUTER_OVERLAP,
+        HYB_WIDE_HOP,
+        HYB_UNPOOL_ROWS,
+        HYB_DRAFTER_TP,
+        HYB_DRAFTER_CONV,
+        HYB_EXPERT_PLACEMENT,
+        HYB_FINALIZE_INTO_COMBINE,
+        HYB_VOCAB_HEAD,
+        HYB_GLUE,
+        HYB_GLUE_FIN,
+        HYB_GLUE_SCALES,
+        HYB_GLUE_UNPOOL,
+        HYB_GLUE_POOL,
+        HYB_DRAFT_TOPK,
+        HYB_SPLIT_SAMPLER,
+    }
 )
 
 

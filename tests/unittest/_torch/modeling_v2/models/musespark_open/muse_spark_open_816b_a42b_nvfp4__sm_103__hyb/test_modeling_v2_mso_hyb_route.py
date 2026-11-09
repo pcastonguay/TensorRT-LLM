@@ -324,7 +324,22 @@ def test_scan_reads_only_the_hybrid_items_and_never_raises():
 
 def test_items_are_the_read_ids():
     assert switches.ITEMS == {
-        "HYB", "HYB_ROUTER_OVERLAP", "HYB_WIDE_HOP", "HYB_UNPOOL_ROWS", "HYB_DRAFTER_TP", "HYB_DRAFTER_CONV"
+        "HYB",
+        "HYB_ROUTER_OVERLAP",
+        "HYB_WIDE_HOP",
+        "HYB_UNPOOL_ROWS",
+        "HYB_DRAFTER_TP",
+        "HYB_DRAFTER_CONV",
+        "HYB_EXPERT_PLACEMENT",
+        "HYB_FINALIZE_INTO_COMBINE",
+        "HYB_VOCAB_HEAD",
+        "HYB_GLUE",
+        "HYB_GLUE_FIN",
+        "HYB_GLUE_SCALES",
+        "HYB_GLUE_UNPOOL",
+        "HYB_GLUE_POOL",
+        "HYB_DRAFT_TOPK",
+        "HYB_SPLIT_SAMPLER",
     }
     assert not hasattr(switches, "HYB_PAD_MASK")  # the dead switch is gone
 
