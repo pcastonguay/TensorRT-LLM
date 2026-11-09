@@ -82,10 +82,15 @@ def test_merge_topk_selects_the_full_rows_topk(t, k, vocab):
     full = _tie_rows(6, vocab, seed=vocab + k)
     ref_v, ref_i = _reference_topk(full, k)
     for values, ids in _merge_all_ranks(full, k, t):
-        # Same values in the same (descending) order, and the same id set per row (ties by lowest id).
-        assert torch.equal(values.nan_to_num(nan=7.0), ref_v.nan_to_num(nan=7.0))
+        # Same values in the same (descending) order. Which tied ids are kept is the topk kernel's rule: CUDA keeps the
+        # lowest (checked against CUDA torch.topk by the device test); the CPU kernel does not, so here the id sets
+        # are compared only where the k-th value is not tied past the k-th place, and every id must carry its value.
+        assert torch.equal(values, ref_v)
+        assert torch.equal(full.gather(-1, ids), values)
         for r in range(full.shape[0]):
-            assert sorted(ids[r].tolist()) == sorted(ref_i[r].tolist()), r
+            kth = ref_v[r, -1]
+            if int((full[r] == kth).sum()) == int((ref_v[r] == kth).sum()):
+                assert sorted(ids[r].tolist()) == sorted(ref_i[r].tolist()), r
 
 
 def test_merge_topk_distinct_values_match_torch_topk():

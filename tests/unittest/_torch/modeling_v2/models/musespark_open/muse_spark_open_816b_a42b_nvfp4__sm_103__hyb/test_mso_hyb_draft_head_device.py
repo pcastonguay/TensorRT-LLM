@@ -147,8 +147,15 @@ def test_d1_cap_and_topk_bitwise(weight, rows):
         got_v, got_i = _merge(locs)
         ties = int(sum(int(torch.unique(ref_v[i]).numel() < K) for i in range(rows)))
         print(f"[d1d2] D1 topk rows {rows} forced {forced}: rows with ties in the top-{K} {ties}/{rows}")
+        # Values: bitwise, order included. Ids: the same set per row and each id carries its value; the order of
+        # equal values is CUDA topk's own (it changes with the row count: lowest id first up to 128 rows here, not
+        # above), so only the first-place-in-tie order is reported, not asserted. The drafts are checked below.
         assert torch.equal(got_v, ref_v)
-        assert torch.equal(got_i, ref_i), (got_i != ref_i).nonzero()[:5]
+        assert torch.equal(torch.sort(got_i, -1).values, torch.sort(ref_i, -1).values)
+        assert torch.equal(f.gather(-1, got_i), ref_v)
+        order = int((got_i != ref_i).any(-1).sum())
+        print(f"[d1d2] D1 topk rows {rows} forced {forced}: rows whose tied candidates are ordered differently "
+              f"{order}/{rows}")
 
 
 def test_d1_compact_argmax_cuda():
@@ -164,7 +171,7 @@ def test_d1_compact_argmax_cuda():
         assert torch.equal(draft_head.compact_argmax(ids, scores), torch.argmax(row, dim=-1))
 
 
-@pytest.mark.parametrize("rows", (56, 224))
+@pytest.mark.parametrize("rows", (56, 224, 336))
 def test_d1_drafts_end_to_end(weight, rows):
     from tensorrt_llm._torch.models.modeling_dflash import DFlash2CandidateSelector, dflash2_walk_candidate_paths
 
@@ -193,9 +200,16 @@ def test_d1_drafts_end_to_end(weight, rows):
     # D1.
     v, i = _merge([_draft_transform(sh) for sh in shards])
     i, v = i.view(B, KD, K), v.view(B, KD, K)
-    assert torch.equal(i, ci) and torch.equal(v, uv)
+    assert torch.equal(v, uv) and torch.equal(torch.sort(i, -1).values, torch.sort(ci, -1).values)
     realized2 = dflash2_walk_candidate_paths(i, sel(i, v, hid, anchors))
     got = draft_head.compact_argmax(i, realized2.to(torch.float32)).int()
+    # Also the built-in statements on D1's candidates (isolates compact_argmax from the candidate order).
+    block2 = full.clone()
+    block2.fill_(float("-inf"))
+    block2.scatter_(-1, i, realized2.to(block2.dtype))
+    assert torch.equal(got, torch.argmax(block2, dim=-1).int())
+    print(f"[d1d2] D1 drafts rows {rows}: candidate order differs in {int((i != ci).any(-1).sum())}/{B * KD} "
+          f"positions; draft tokens differ in {int((got != ref).sum())}/{B * KD}")
     assert torch.equal(got, ref)
 
 
