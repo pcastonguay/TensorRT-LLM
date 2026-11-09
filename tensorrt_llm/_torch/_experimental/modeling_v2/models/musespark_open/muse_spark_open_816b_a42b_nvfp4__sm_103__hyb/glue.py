@@ -176,7 +176,9 @@ def _install_wide(rows_unpool, plans, role: str, table: Tuple[str, ...]) -> None
     """
     held_plans = list(getattr(rows_unpool, "wide_plans", ()))
     for plan in plans:
-        if plan.wide.get(role) is not None:
+        # The tip sm_103__tep DenseGemmPlan has no construction-time wide table (#21754 moved
+        # wide_dense_gemms to sm_107__tep); a plan without one has nothing to conflict with.
+        if getattr(plan, "wide", {}).get(role) is not None:
             raise ValueError(f"{TAG}: the dense_gemms plan already has a construction-time {role} wide table")
         held = plan.wide_kernels.get(role)
         if held is not None and tuple(held) != table:
