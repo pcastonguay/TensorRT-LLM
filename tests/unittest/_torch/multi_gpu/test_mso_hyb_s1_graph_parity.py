@@ -58,6 +58,9 @@ COMMON_ENV = {
     "TRTLLM_ADPTP_ATTN_TP": "4",
     "TRTLLM_ADPTP_CHECK": "1",
     "TRTLLM_MSO_ENABLE_HYB": "1",
+    # sm107: the (107, 4) composition's precondition (review V2), so the hybrid routes there and the built-in joins
+    # at <= 32 rows are the cluster boundary (review V6). Inert on sm103 (``fused_kernels_supported``).
+    "MUSESPARK_OPEN_SM107_FUSED_KERNELS": "1",
 }
 
 
