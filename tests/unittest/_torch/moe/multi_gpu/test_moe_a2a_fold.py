@@ -157,10 +157,13 @@ def _canon(snap, n_all):
     out = []
     for src in range(WORLD):
         n = n_all[src]
+        if n == 0:
+            out.append(torch.empty(0, dtype=torch.uint8))
+            continue
         rows = torch.cat([t[src, :n].contiguous().view(torch.uint8).reshape(n, -1) for t in snap], dim=1)
         keys = [bytes(r.tolist()) for r in rows]
         order = sorted(range(n), key=lambda k: keys[k])
-        out.append(rows[order] if n else rows)
+        out.append(rows[order])
     return out
 
 
