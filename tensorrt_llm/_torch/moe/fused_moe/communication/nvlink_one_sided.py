@@ -52,7 +52,7 @@ from tensorrt_llm.math_utils import pad_up
 from .base import Communication
 
 
-_DISPATCH_QUANT_ANNOUNCED = False
+_DISPATCH_QUANT_ANNOUNCED = set()
 
 
 def a2a_dispatch_quant_enabled() -> bool:
@@ -915,19 +915,29 @@ class NVLinkOneSided(Communication):
                 raise RuntimeError("dispatch_quant_backend given but in-dispatch quantization is off")
             if hidden_states_sf is not None or hidden_states.dtype != torch.bfloat16:
                 raise RuntimeError("in-dispatch quantization takes the unquantized BF16 activation")
-            w = getattr(dispatch_quant_backend, "w3_w1_weight", None)
-            if w is not None and w.shape[-1] * 2 != hidden_states.shape[-1]:
-                raise RuntimeError("in-dispatch quantization: activation would need padding")
             cache = self.__dict__.setdefault("_dispatch_quant_scales", {})
-            fp4_global_scale = cache.get(id(dispatch_quant_backend))
-            if fp4_global_scale is None:
-                fp4_global_scale = self.dispatch_quant_scale(dispatch_quant_backend)
-                cache[id(dispatch_quant_backend)] = fp4_global_scale
+            key = id(dispatch_quant_backend)
+            if key not in cache:
+                try:
+                    # quantize_input pads only when w3_w1_weight.shape[-1] * 2 > hidden (same test here).
+                    w = getattr(dispatch_quant_backend, "w3_w1_weight", None)
+                    if w is not None and w.shape[-1] * 2 - hidden_states.shape[-1] > 0:
+                        raise RuntimeError("TLLM_MOE_A2A_DISPATCH_QUANT=1 refused: activation would need padding")
+                    cache[key] = self.dispatch_quant_scale(dispatch_quant_backend)
+                    msg = "[moe_a2a] dispatch_quant ON (NVFP4 quantize inside the fence dispatch)"
+                except RuntimeError as exc:
+                    # Not bitwise-equivalent for this backend: keep the backend's own quantize_input.
+                    cache[key] = None
+                    msg = f"[moe_a2a] dispatch_quant FALLBACK ({exc}); using backend.quantize_input"
                 global _DISPATCH_QUANT_ANNOUNCED
-                if not _DISPATCH_QUANT_ANNOUNCED:
-                    _DISPATCH_QUANT_ANNOUNCED = True
-                    print("[moe_a2a] dispatch_quant ON (NVFP4 quantize inside the fence dispatch)",
-                          file=sys.stderr, flush=True)
+                if msg not in _DISPATCH_QUANT_ANNOUNCED:
+                    _DISPATCH_QUANT_ANNOUNCED.add(msg)
+                    print(msg, file=sys.stderr, flush=True)
+            fp4_global_scale = cache[key]
+            if fp4_global_scale is None:
+                hidden_states, hidden_states_sf = dispatch_quant_backend.quantize_input(hidden_states)
+                dispatch_quant_backend = None
+        if fp4_global_scale is not None:
             can_use_cft_for_dispatch = False
             cols = hidden_states.shape[-1]
             # shape / element-size stand-ins for the region and CFT checks (never read)

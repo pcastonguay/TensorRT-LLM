@@ -84,6 +84,34 @@ def _fake_comm():
     return f
 
 
+def test_padding_falls_back_to_quantize_input():
+    """A config that is not bitwise (here: padding) falls back to the backend's quantize_input + plain dispatch."""
+    T, H = 2, 8192
+    calls = {}
+    f = _fake_comm()
+    x = torch.randn(T, H).to(torch.bfloat16)
+    fp4, sf = torch.zeros(T, H // 2, dtype=torch.uint8), torch.zeros(T, H // 16, dtype=torch.uint8)
+    be = _backend(w3_w1_weight=torch.empty(2, 16, 4160, dtype=torch.uint8))
+    be.quantize_input = lambda t: (calls.setdefault("quant", t) is t and fp4, sf)
+
+    def fake_dispatch(*args):
+        calls["args"] = args
+        rt = args[4]
+        recv = [torch.zeros(4, rt, H // 2, dtype=torch.uint8), torch.zeros(4, rt, H // 16, dtype=torch.uint8),
+                torch.zeros(4, rt, 8, dtype=torch.int32)]
+        return recv, nos.NVLinkOneSided._check_dispatch_region(f, list(args[1]), rt), torch.empty(0)
+
+    ops = SimpleNamespace(moe_a2a_dispatch=fake_dispatch, moe_a2a_sanitize_expert_ids=lambda *a: None)
+    with mock.patch.dict(os.environ, {ENV: "1"}), \
+            mock.patch.object(nos, "reject_rank_mask_cuda_graph_capture", lambda *a: None), \
+            mock.patch.object(torch.ops, "trtllm", ops, create=True):
+        nos.NVLinkOneSided.dispatch(f, x, None, torch.zeros(T, 8, dtype=torch.int32), None, [T, 2, 2, 2],
+                                    dispatch_quant_backend=be)
+    assert calls["quant"] is x
+    a = calls["args"]
+    assert a[1][0] is fp4 and a[1][1] is sf and len(a[1]) == 3 and a[15] is None
+
+
 def test_dispatch_wiring():
     T, H = 3, 8192
     calls = {}
