@@ -547,7 +547,14 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 dispatch_kwargs["remove_adapter"] = use_deep_ep_direct_metadata
 
             uses_internal_dispatch_quantization = moe.comm.uses_internal_dispatch_quantization()
-            if supports_post_quant:
+            # NVLinkOneSided with TLLM_MOE_A2A_DISPATCH_QUANT=1 supports post-quant dispatch (linear SFs on the
+            # wire) but quantizes inside its dispatch kernel: take the Dispatch -> (no) Quantize branch.
+            onesided_internal_quant = (
+                uses_internal_dispatch_quantization
+                and not used_fused_route_quant
+                and getattr(moe.comm, "dispatch_quant_scale", None) is not None
+            )
+            if supports_post_quant and not onesided_internal_quant:
                 # Quantize -> Dispatch
                 if not used_fused_route_quant:
                     x, x_sf = moe.backend.quantize_input(x)
@@ -571,6 +578,10 @@ class ExternalCommMoEScheduler(MoEScheduler):
                     moe._load_balancer_update_statistic_with_gathered_statistic(gathered_stats)
             else:
                 # Dispatch -> Quantize
+                if onesided_internal_quant:
+                    # NVLinkOneSided (TLLM_MOE_A2A_DISPATCH_QUANT=1): the dispatch kernel runs the backend's
+                    # quantize_input math itself; it needs the backend to read (and validate) the scale.
+                    dispatch_kwargs["dispatch_quant_backend"] = moe.backend
                 x, x_sf, token_selected_slots, token_final_scales = moe.comm.dispatch(
                     hidden_states=x,
                     hidden_states_sf=None,  # not quantized yet

@@ -108,6 +108,14 @@ struct DispatchKernelPointers
     // LE counters grow monotonically; the baseline tracks the previous cumulative value.
     uint64_t* dispatch_counter_baseline; // [ep_size]
 
+    // Optional in-dispatch NVFP4 quantization (TLLM_MOE_A2A_DISPATCH_QUANT, fence path): payload 0's source is the
+    // BF16 activation [local_num_tokens, quant_num_cols]; each CTA quantizes its token with the fp4_quantize kernel's
+    // own device function (cvt_warp_fp16_to_fp4<bf16, 16, E4M3>, linear SF) into shared memory, then sends payload 0 =
+    // the packed FP4 row (quant_num_cols / 2 bytes) and payload 1 = its scale factors (quant_num_cols / 16 bytes).
+    bool quant_fp4_payload0{false};
+    float const* quant_global_scale{nullptr};
+    int quant_num_cols{0};
+
     // Optional CFT dispatch-side expert-id sanitization.  Invalid padding tokens in the received
     // expert-id payload are filled after recv_counters are known, avoiding a separate sanitize kernel.
     bool sanitize_expert_ids;
@@ -206,6 +214,12 @@ struct MoeA2ADispatchParams
 
     // Cumulative counter baselines (regular device memory)
     uint64_t* cft_dispatch_counter_baseline; // [ep_size]
+
+    // In-dispatch NVFP4 quantization (see DispatchKernelPointers::quant_fp4_payload0). payloads[0].src_data is the
+    // BF16 activation; payloads[0] / payloads[1] describe the FP4 / SF wire payloads.
+    bool quant_fp4_payload0{false};
+    float const* quant_global_scale{nullptr};
+    int quant_num_cols{0};
 
     // Fold-prepare (TLLM_MOE_A2A_FOLD_PREPARE=1, fence path only): no prepare-dispatch launch; the dispatch
     // kernel's elected CTA advances flag_val to this round's combine value, resets the counters for the next

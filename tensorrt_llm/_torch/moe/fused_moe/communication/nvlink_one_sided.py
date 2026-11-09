@@ -52,6 +52,16 @@ from tensorrt_llm.math_utils import pad_up
 from .base import Communication
 
 
+_DISPATCH_QUANT_ANNOUNCED = False
+
+
+def a2a_dispatch_quant_enabled() -> bool:
+    """TLLM_MOE_A2A_DISPATCH_QUANT=1 (default off): NVLinkOneSided takes BF16 activations and the fence dispatch
+    kernel quantizes each token to NVFP4 with fp4_quantize's own device function (bitwise), removing the separate
+    quantize kernel in front of the dispatch. Needs an NVFP4 TRTLLM backend with a scalar fc31_input_scale."""
+    return os.environ.get("TLLM_MOE_A2A_DISPATCH_QUANT") == "1"
+
+
 def a2a_fold_prepare_enabled() -> bool:
     """TLLM_MOE_A2A_FOLD_PREPARE=1 (default off): see moeA2AFoldPrepareEnabled() in moeAlltoAllOp.cpp."""
     return os.environ.get("TLLM_MOE_A2A_FOLD_PREPARE") == "1"
@@ -626,9 +636,36 @@ class NVLinkOneSided(Communication):
 
     def supports_post_quant_dispatch(self) -> bool:
         """
-        NVLINK one-sided comm supports post-quant dispatch.
+        NVLINK one-sided comm supports post-quant dispatch. (With in-dispatch quantization the SFs still arrive
+        linear / unswizzled, exactly as after a post-quant dispatch, so this stays True; the scheduler checks
+        uses_internal_dispatch_quantization() to skip its own quantize.)
         """
         return True
+
+    def uses_internal_dispatch_quantization(self) -> bool:
+        """TLLM_MOE_A2A_DISPATCH_QUANT=1: the fence dispatch kernel quantizes BF16 -> NVFP4 per token."""
+        return a2a_dispatch_quant_enabled() and not self._rank_mask_enabled
+
+    @staticmethod
+    def dispatch_quant_scale(backend) -> torch.Tensor:
+        """The global scale the backend's quantize_input would use; refuses anything that would not be bitwise
+        fp4_quantize(x, fc31_input_scale, 16, sf_use_ue8m0=False, swizzled=False)."""
+        scale = getattr(backend, "fc31_input_scale", None)
+        why = []
+        if not getattr(backend, "has_nvfp4", False):
+            why.append("backend is not NVFP4")
+        if scale is None or scale.numel() != 1 or scale.dtype != torch.float32:
+            why.append("fc31_input_scale is not one float32")
+        if getattr(backend, "fc31_act_scale", None) is not None:
+            why.append("fc31_act_scale (AWQ pre-quant scale) is set")
+        if getattr(backend, "scaling_vector_size", 16) != 16:
+            why.append("scaling_vector_size != 16")
+        op_backend = getattr(backend, "op_backend", None)
+        if op_backend is not None and type(op_backend).__name__ != "TRTLLMOpBackend":
+            why.append(f"op backend {type(op_backend).__name__} (needs TRTLLMOpBackend's fp4_quantize)")
+        if why:
+            raise RuntimeError("TLLM_MOE_A2A_DISPATCH_QUANT=1 refused: " + "; ".join(why))
+        return scale.reshape(1)
 
     @classmethod
     def _release_workspace(cls, workspace_key: Tuple[object, ...]) -> None:
@@ -870,6 +907,35 @@ class NVLinkOneSided(Communication):
         # Build payloads list - match TRTLLMGen baseline order for optimal performance
         # Order: [hidden_states, hidden_states_sf (optional), token_selected_slots, token_final_scales (optional)]
 
+        dispatch_quant_backend = kwargs.get("dispatch_quant_backend")
+        fp4_global_scale = None
+        if dispatch_quant_backend is not None:
+            # In-dispatch NVFP4 quantization: payload 0 is BF16 here; on the wire it is the FP4 row + its SFs.
+            if not self.uses_internal_dispatch_quantization():
+                raise RuntimeError("dispatch_quant_backend given but in-dispatch quantization is off")
+            if hidden_states_sf is not None or hidden_states.dtype != torch.bfloat16:
+                raise RuntimeError("in-dispatch quantization takes the unquantized BF16 activation")
+            w = getattr(dispatch_quant_backend, "w3_w1_weight", None)
+            if w is not None and w.shape[-1] * 2 != hidden_states.shape[-1]:
+                raise RuntimeError("in-dispatch quantization: activation would need padding")
+            cache = self.__dict__.setdefault("_dispatch_quant_scales", {})
+            fp4_global_scale = cache.get(id(dispatch_quant_backend))
+            if fp4_global_scale is None:
+                fp4_global_scale = self.dispatch_quant_scale(dispatch_quant_backend)
+                cache[id(dispatch_quant_backend)] = fp4_global_scale
+                global _DISPATCH_QUANT_ANNOUNCED
+                if not _DISPATCH_QUANT_ANNOUNCED:
+                    _DISPATCH_QUANT_ANNOUNCED = True
+                    print("[moe_a2a] dispatch_quant ON (NVFP4 quantize inside the fence dispatch)",
+                          file=sys.stderr, flush=True)
+            can_use_cft_for_dispatch = False
+            cols = hidden_states.shape[-1]
+            # shape / element-size stand-ins for the region and CFT checks (never read)
+            stub = hidden_states.new_zeros((1, 1), dtype=torch.uint8)
+            wire_payloads = [
+                stub.expand(hidden_states.shape[0], cols // 2),
+                stub.expand(hidden_states.shape[0], cols // 16),
+            ]
         payloads = []
         payloads.append(hidden_states)
         if hidden_states_sf is not None:
@@ -878,11 +944,12 @@ class NVLinkOneSided(Communication):
         payloads.append(token_selected_slots)
         if token_final_scales is not None:
             payloads.append(token_final_scales)
-        dispatch_payload_end = self._check_dispatch_region(payloads, runtime_max_tokens_per_rank)
+        region_payloads = payloads if fp4_global_scale is None else wire_payloads + payloads[1:]
+        dispatch_payload_end = self._check_dispatch_region(region_payloads, runtime_max_tokens_per_rank)
         can_use_cft_for_dispatch = _use_cft_for_dispatch_payloads(
-            can_use_cft_for_dispatch, payloads
+            can_use_cft_for_dispatch, region_payloads
         )
-        expert_id_payload_index = len(payloads) - (2 if token_final_scales is not None else 1)
+        expert_id_payload_index = len(region_payloads) - (2 if token_final_scales is not None else 1)
         # Fold-prepare (TLLM_MOE_A2A_FOLD_PREPARE=1): the fence dispatch kernel sanitizes as well.
         can_fuse_sanitize = can_use_cft_for_dispatch or a2a_fold_prepare_enabled()
 
@@ -918,6 +985,7 @@ class NVLinkOneSided(Communication):
                 int(self.invalid_token_expert_id) if can_fuse_sanitize else None,
                 self._rank_mask_enabled,
                 active_rank_mask,
+                fp4_global_scale,
             )
         )
         self._watchdog_coordinator.watch_collective(
@@ -941,7 +1009,7 @@ class NVLinkOneSided(Communication):
         # Payload order matches input:
         # [hidden_states, hidden_states_sf (optional), token_selected_slots, token_final_scales (optional)]
         hidden_states_recv = recv_buffers[0]
-        if hidden_states_sf is not None:
+        if hidden_states_sf is not None or fp4_global_scale is not None:
             hidden_states_sf_recv = recv_buffers[1]
             token_selected_slots_recv = recv_buffers[2]
             token_final_scales_recv = recv_buffers[3] if token_final_scales is not None else None

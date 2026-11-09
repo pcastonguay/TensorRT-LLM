@@ -279,6 +279,11 @@ __device__ __forceinline__ bool is_rank_active(uint64_t const* mask, int rank)
 // Each A2A round uses two consecutive flag values: 2N + 1 for dispatch and
 // 2N + 2 for combine. Subtracting one and dividing by two maps both values
 // to round N; the low bit selects the alternating counter bank.
+// Shared-memory byte offset of the in-dispatch quantization staging (after the 2 * TOP_K routing ints).
+constexpr int kDispatchQuantSmemOffset = 2 * kMaxTopK * static_cast<int>(sizeof(int)) <= 128
+    ? 128
+    : ((2 * kMaxTopK * static_cast<int>(sizeof(int)) + 127) / 128) * 128;
+
 __device__ __forceinline__ uint32_t round_parity(uint32_t flag_val)
 {
     return ((flag_val - 1U) >> 1U) & 1U;
@@ -489,6 +494,25 @@ __global__ void moeA2APrepareDispatchKernel(
 // bit-identical; only the counter reset moves from the start of a round to the end of the previous one.
 // Requires the fence path, no rank mask; the op refuses other combinations.
 // ----------------------------------------------------------------------------
+// In-dispatch NVFP4 quantization of one BF16 row into shared memory: the body of quantize_with_block_size
+// (FP16_TO_FP4, SF_VEC_SIZE 16, E4M3 SF, LINEAR layout) for one row, i.e. the same device function on the same
+// 8-element vectors, the same SF writer (even thread of each pair) and the same global scale -> bit-identical to
+// torch.ops.trtllm.fp4_quantize(x, scale, 16, False, False) for that row. Requires blockDim.x | num_cols / 8.
+__device__ __forceinline__ void dispatch_quant_row_fp4(
+    __nv_bfloat16 const* src_row, uint8_t* q_row, uint8_t* sf_row, int num_cols, float sf_scale_val)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    using PV = PackedVec<__nv_bfloat16>;
+    int const num_vecs = num_cols / CVT_ELTS_PER_THREAD;
+    for (int c = threadIdx.x; c < num_vecs; c += blockDim.x)
+    {
+        PV v = reinterpret_cast<PV const*>(src_row)[c];
+        uint8_t* sf_out = (threadIdx.x % 2 == 0) ? sf_row + c / 2 : nullptr;
+        reinterpret_cast<uint32_t*>(q_row)[c] = cvt_warp_fp16_to_fp4<__nv_bfloat16, 16, false>(v, sf_scale_val, sf_out);
+    }
+#endif
+}
+
 template <int TOP_K>
 __device__ __forceinline__ void fold_store_invalid_expert_ids(int32_t* expert_ids, int32_t invalid_expert_id)
 {
@@ -689,12 +713,30 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
             topk_send_indices[k] = smem_topk_send_indices[k];
         }
 
+        // In-dispatch NVFP4 quantization: stage this token's FP4 row + SFs in shared memory (after the routing
+        // tile, 128-byte aligned) and send them as payloads 0 / 1.
+        uint8_t* quant_q = nullptr;
+        uint8_t* quant_sf = nullptr;
+        if (ptrs.quant_fp4_payload0)
+        {
+            quant_q = reinterpret_cast<uint8_t*>(smem) + kDispatchQuantSmemOffset;
+            quant_sf = quant_q + ptrs.quant_num_cols / 2;
+            __nv_bfloat16 const* src_row = static_cast<__nv_bfloat16 const*>(ptrs.src_data_ptrs[0])
+                + static_cast<size_t>(local_token_idx) * ptrs.quant_num_cols;
+            dispatch_quant_row_fp4(src_row, quant_q, quant_sf, ptrs.quant_num_cols, *ptrs.quant_global_scale);
+            __syncthreads();
+        }
+
         // Perform a single source load and TOP_K fanout per payload
         for (int payload_idx = 0; payload_idx < num_payloads; payload_idx++)
         {
             uint8_t const* src_data = static_cast<uint8_t const*>(ptrs.src_data_ptrs[payload_idx]);
             int bytes_per_token = ptrs.payload_bytes_per_token[payload_idx];
             uint8_t const* src_ptr = src_data + local_token_idx * bytes_per_token;
+            if (quant_q != nullptr && payload_idx < 2)
+            {
+                src_ptr = payload_idx == 0 ? quant_q : quant_sf;
+            }
 
             vectorized_dispatch<TOP_K>(src_ptr, bytes_per_token, rank_id, max_tokens_per_rank, payload_idx, ptrs,
                 topk_target_ranks, topk_send_indices);
@@ -1425,6 +1467,22 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
 
     int const kBlockSize = tensorrt_llm::common::getEnvMoeA2ADispatchBlockSize();
 
+    kernel_ptrs.quant_fp4_payload0 = params.quant_fp4_payload0;
+    kernel_ptrs.quant_global_scale = params.quant_global_scale;
+    kernel_ptrs.quant_num_cols = params.quant_num_cols;
+    if (params.quant_fp4_payload0)
+    {
+        TLLM_CHECK_WITH_INFO(!params.use_cft_counted_writes, "in-dispatch quantization is a fence-path feature");
+        TLLM_CHECK_WITH_INFO(params.quant_num_cols > 0 && params.quant_num_cols % (16 * 2) == 0
+                && (params.quant_num_cols / 8) % kBlockSize == 0,
+            "in-dispatch quantization needs num_cols %% 32 == 0 and dispatch block size | num_cols / 8 (cols %d, "
+            "block %d)",
+            params.quant_num_cols, kBlockSize);
+        TLLM_CHECK(params.num_payloads >= 2 && params.quant_global_scale != nullptr);
+        TLLM_CHECK(params.payloads[0].element_size * params.payloads[0].elements_per_token == params.quant_num_cols / 2);
+        TLLM_CHECK(params.payloads[1].element_size * params.payloads[1].elements_per_token == params.quant_num_cols / 16);
+    }
+
     int grid_size = params.local_num_tokens;
     if (grid_size == 0)
     {
@@ -1433,6 +1491,10 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
 
     int const routing_bytes = 2 * params.top_k * static_cast<int>(sizeof(int));
     int shared_bytes = routing_bytes;
+    if (params.quant_fp4_payload0)
+    {
+        shared_bytes = kDispatchQuantSmemOffset + params.quant_num_cols / 2 + params.quant_num_cols / 16;
+    }
 
     if (params.use_cft_counted_writes)
     {

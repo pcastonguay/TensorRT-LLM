@@ -500,7 +500,8 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     torch::Tensor const& workspace, torch::Tensor const& metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
     int64_t epSize, int64_t topK, int64_t numExperts, torch::optional<torch::Tensor> eplbLocalStats,
     bool useCftCountedWrites, torch::optional<int64_t> expertIdPayloadIndex,
-    torch::optional<int64_t> invalidTokenExpertId, bool enableRankMask, torch::optional<torch::Tensor> activeRankMask)
+    torch::optional<int64_t> invalidTokenExpertId, bool enableRankMask, torch::optional<torch::Tensor> activeRankMask,
+    torch::optional<torch::Tensor> fp4GlobalScale)
 {
     using tensorrt_llm::kernels::moe_comm::PayloadDescriptor;
     using tensorrt_llm::kernels::moe_comm::MoeA2ADispatchParams;
@@ -569,10 +570,42 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     std::vector<int> payloadElementsPerToken;
     std::vector<size_t> payloadRecvBufferOffsets;
 
+    // In-dispatch NVFP4 quantization (TLLM_MOE_A2A_DISPATCH_QUANT path): input payload 0 is the BF16 activation;
+    // on the wire it becomes two payloads, the packed FP4 row (cols / 2 bytes) and its linear SFs (cols / 16 bytes).
+    // Wire payload indices (expert_id_payload_index, the returned receive tensors) count both.
+    bool const quantFp4 = fp4GlobalScale.has_value();
+    int quantNumCols = 0;
+    if (quantFp4)
+    {
+        TORCH_CHECK(!useCftCountedWrites && !enableRankMask, "in-dispatch quantization needs the fence path");
+        TORCH_CHECK(!inputPayloads.empty() && inputPayloads[0].scalar_type() == torch::kBFloat16,
+            "in-dispatch quantization: payload 0 must be the BF16 activation");
+        CHECK_TH_CUDA(fp4GlobalScale.value());
+        TORCH_CHECK(fp4GlobalScale->scalar_type() == torch::kFloat32 && fp4GlobalScale->numel() == 1,
+            "fp4_global_scale must be one float32");
+        quantNumCols = static_cast<int>(inputPayloads[0].size(1));
+        TORCH_CHECK(quantNumCols % 32 == 0, "in-dispatch quantization: hidden size must be a multiple of 32");
+        TORCH_CHECK(inputPayloads.size() + 1 <= static_cast<size_t>(kMaxPayloads), "Too many input payloads");
+    }
+    // (input index, element size, elements per token) per wire payload
+    std::vector<std::tuple<int, int, int>> wire;
+    for (int i = 0; i < static_cast<int>(inputPayloads.size()); i++)
+    {
+        if (quantFp4 && i == 0)
+        {
+            wire.emplace_back(0, 1, quantNumCols / 2);
+            wire.emplace_back(0, 1, quantNumCols / 16);
+            continue;
+        }
+        wire.emplace_back(i, static_cast<int>(inputPayloads[i].dtype().itemsize()),
+            static_cast<int>(inputPayloads[i].dim() == 2 ? inputPayloads[i].size(1) : 0));
+    }
+
     // Start offset for the first payload
     size_t currentOffset = static_cast<size_t>(offsets[PAYLOAD_DATA_OFFSET_INDEX]);
-    for (auto const& payload : inputPayloads)
+    for (auto const& [inputIdx, wireElementSize, wireElementsPerToken] : wire)
     {
+        auto const& payload = inputPayloads[inputIdx];
         CHECK_CONTIGUOUS(payload);
         CHECK_TH_CUDA(payload);
         TORCH_CHECK(payload.dim() == 2, "payload must be a 2D tensor");
@@ -583,8 +616,8 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
         // dynamically determined based on bytes per token of this payload.
         TORCH_CHECK(reinterpret_cast<uintptr_t>(payload.data_ptr()) % 16 == 0, "payload must be 16-byte aligned");
 
-        int elementsPerToken = static_cast<int>(payload.size(1));
-        int elementSize = static_cast<int>(payload.dtype().itemsize());
+        int elementsPerToken = wireElementsPerToken;
+        int elementSize = wireElementSize;
         // Each payload buffer stores data from ALL ranks
         int64_t bytesPerPayload = epSize * runtimeMaxTokensPerRank * elementsPerToken * elementSize;
 
@@ -603,9 +636,10 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     if (sanitizeExpertIds)
     {
         expertIdPayloadIdx = static_cast<int>(*expertIdPayloadIndex);
-        TORCH_CHECK(expertIdPayloadIdx >= 0 && expertIdPayloadIdx < static_cast<int>(inputPayloads.size()),
+        TORCH_CHECK(expertIdPayloadIdx >= 0 && expertIdPayloadIdx < static_cast<int>(wire.size())
+                && !(quantFp4 && expertIdPayloadIdx < 2),
             "expert_id_payload_index out of range");
-        auto const& expertIdPayload = inputPayloads[expertIdPayloadIdx];
+        auto const& expertIdPayload = inputPayloads[std::get<0>(wire[expertIdPayloadIdx])];
         CHECK_TYPE(expertIdPayload, torch::kInt32);
         TORCH_CHECK(expertIdPayload.size(1) == topK, "expert-id payload must have topK columns");
         invalidExpertId = static_cast<int32_t>(*invalidTokenExpertId);
@@ -633,11 +667,11 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
         "rankWorkSpacePtr must be %d-byte aligned", CACHELINE_ALIGNMENT);
 
     // Setup payload descriptors for source data
-    int num_payloads = static_cast<int>(inputPayloads.size());
+    int num_payloads = static_cast<int>(wire.size());
     std::vector<PayloadDescriptor> payloadDescriptors(num_payloads);
     for (int i = 0; i < num_payloads; i++)
     {
-        payloadDescriptors[i].src_data = inputPayloads[i].data_ptr();
+        payloadDescriptors[i].src_data = inputPayloads[std::get<0>(wire[i])].data_ptr();
         payloadDescriptors[i].element_size = payloadElementSizes[i];
         payloadDescriptors[i].elements_per_token = payloadElementsPerToken[i];
     }
@@ -711,6 +745,9 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
         }
     }
     params.use_cft_counted_writes = useCftCountedWrites;
+    params.quant_fp4_payload0 = quantFp4;
+    params.quant_global_scale = quantFp4 ? fp4GlobalScale->data_ptr<float>() : nullptr;
+    params.quant_num_cols = quantNumCols;
     params.fold_prepare = moeA2AFoldPrepareEnabled();
     if (params.fold_prepare)
     {
@@ -785,7 +822,8 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     std::vector<torch::Tensor> recvTensors;
     for (int payload_idx = 0; payload_idx < num_payloads; payload_idx++)
     {
-        auto const& payload = inputPayloads[payload_idx];
+        auto const& payload = inputPayloads[std::get<0>(wire[payload_idx])];
+        auto const recvOptions = (quantFp4 && payload_idx < 2) ? payload.options().dtype(torch::kUInt8) : payload.options();
         void* recvDataPtr;
         if (useCftCountedWrites)
         {
@@ -797,7 +835,7 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
             recvDataPtr = rankWorkSpacePtr + payloadRecvBufferOffsets[payload_idx];
         }
         auto recvTensor = torch::from_blob(
-            recvDataPtr, {epSize, runtimeMaxTokensPerRank, payloadElementsPerToken[payload_idx]}, payload.options());
+            recvDataPtr, {epSize, runtimeMaxTokensPerRank, payloadElementsPerToken[payload_idx]}, recvOptions);
         recvTensors.push_back(recvTensor);
     }
 
@@ -1142,7 +1180,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, module)
         "int? expert_id_payload_index=None, "
         "int? invalid_token_expert_id=None, "
         "bool enable_rank_mask=False, "
-        "Tensor? active_rank_mask=None) -> (Tensor(a!)[], int, Tensor(a!))");
+        "Tensor? active_rank_mask=None, "
+        "Tensor? fp4_global_scale=None) -> (Tensor(a!)[], int, Tensor(a!))");
     module.def(
         "moe_a2a_combine(Tensor(a) payload, int local_num_tokens,"
         "Tensor(a!) workspace, Tensor metainfo, int runtime_max_tokens_per_rank, "
