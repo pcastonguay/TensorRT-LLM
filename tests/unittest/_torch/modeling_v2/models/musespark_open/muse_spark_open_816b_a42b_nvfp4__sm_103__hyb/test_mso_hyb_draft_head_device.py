@@ -69,9 +69,10 @@ def _target_constants():
     if d:
         cfg = json.load(open(os.path.join(d, "config.json")))
         for c in (cfg, cfg.get("text_config", {})):
-            if "metap_multiplier" in c and "output_soft_cap_temp" in c:
-                print(f"[d1d2] target cap constants {c['metap_multiplier']} {c['output_soft_cap_temp']}")
-                return float(c["metap_multiplier"]), float(c["output_soft_cap_temp"])
+            for mk, ck in (("metap_multiplier", "output_soft_cap_temp"), ("output_multiplier", "final_logit_softcapping")):
+                if mk in c and ck in c:
+                    print(f"[d1d2] target cap constants {mk}={c[mk]!r} {ck}={c[ck]!r}")
+                    return float(c[mk]), float(c[ck])
         print("[d1d2] target cap constants not in config.json; using the drafter's")
     return DRAFT_M, DRAFT_CAP
 
