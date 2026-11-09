@@ -8,7 +8,8 @@ forced to 3 so both runs take the same steps), eager (no CUDA graphs, so the Pyt
 1. ``record``: the hybrid target (``TRTLLM_ADPTP_ATTN_TP=4``, ``TRTLLM_MSO_ENABLE_HYB=1``, MNNVL o_proj all-reduce,
    ``modeling_v2=require``) serves three phases: 1 request (8-row decode steps: ``post_attention_hop`` armed, the
    B2 guard passes on ``_group_join``, the 1..8-row ``dense_gemms`` tables, the single-sequence SWA paths),
-   2 requests (16 rows: the multi-request paths, no hop) and 10 requests (80 rows: ``decode_kv_splits``).
+   2 requests (16 rows: the multi-request paths) and 10 requests (80 rows: ``decode_kv_splits``); with S1b
+   (``multi_request_post_attention_hop`` in the plan) the 16- and 80-row decode steps arm the wide hop.
    ``mso_hyb_parity_hook`` records every decoder layer's inputs and its attention-side outputs.
 2. ``replay``: the TEP target at tep4 (no attention DP) with exactly the hybrid's plan (every lever knob ``on`` for the
    hybrid's levers and ``off`` for the rest), the same phases. Each layer's inputs are replaced by the recorded ones,
@@ -17,7 +18,8 @@ forced to 3 so both runs take the same steps), eager (no CUDA graphs, so the Pyt
    MoE input -- must be ``torch.equal`` to the record, on every rank and step, context and generation.
 
 Also asserted: same plan, same step sequence (rows, context requests, hop armed), the fused hop ran on every layer of
-every 8-row step in both runs and on none of the others, and B2: all 62 hybrid attentions are grouped and carry
+every 8-row step in both runs and on none of the others, the wide hop (when the plan has it) on every layer of every
+9..1024-row decode step and on none of the others, and B2: all 62 hybrid attentions are grouped and carry
 ``_group_join`` (no TEP attention is grouped).
 
 Needs ``MSO_D0_MODEL`` and ``MSO_D0_DRAFTER`` (skipped otherwise) and 4 GPUs of sm103. Optional:
@@ -170,17 +172,24 @@ def test_hybrid_attention_bitwise_equals_tep4(tmp_path):
     assert tplans[0]["plan"] == plan, f"TEP plan {tplans[0]['plan']} != hybrid plan {plan}"
     assert all(t["adp_grouped"] == 0 for t in tplans)
 
-    # Same step sequence; the fused hop on every layer of every 8-row step and on no other step.
+    # Same step sequence; the fused hop on every layer of every 8-row step and on no other step; with S1b the wide
+    # hop on every layer of every 9..1024-row decode step and on no other step.
+    wide = "multi_request_post_attention_hop" in plan
+    report["wide_hop"] = wide
+    if wide:
+        assert all(p.get("wide_hop") for p in plans + tplans), "S1b in the plan but no _wide_hop installed"
     for r in range(4):
         m_h, m_t = _jsonl(rec / f"meta_r{r}.jsonl"), _jsonl(rep / f"meta_r{r}.jsonl")
         key = lambda m: (m["rows"], m["ctx"], m["hop_armed"])
         assert [key(m) for m in m_h] == [key(m) for m in m_t], f"rank {r}: the two runs took different steps"
         for m in m_h + m_t:
-            want = m["ctx"] == 0 and m["rows"] <= 8
-            assert m["hop_armed"] == want, m
-            assert m["hop_calls"] == (LAYERS if want else 0), m
+            small = m["ctx"] == 0 and m["rows"] <= 8
+            multi = wide and m["ctx"] == 0 and 9 <= m["rows"] <= 1024
+            assert m["hop_armed"] == (small or multi), m
+            assert m["hop_calls"] == (LAYERS if small else 0), m
+            assert m.get("wide_calls", 0) == (LAYERS if multi else 0), m
     steps = _jsonl(rec / "meta_r0.jsonl")
-    report["steps"] = [(m["rows"], m["ctx"], m["hop_armed"]) for m in steps]
+    report["steps"] = [(m["rows"], m["ctx"], m["hop_armed"], m.get("wide_calls", 0)) for m in steps]
     assert any(m["ctx"] == 0 and m["rows"] == 8 for m in steps), "no 8-row decode step (hop) ran"
     assert any(m["ctx"] == 0 and m["rows"] > 8 for m in steps), "no multi-request decode step ran"
 

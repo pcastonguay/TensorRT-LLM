@@ -63,6 +63,7 @@ class _State:
         self.ref_in = None
         self.ref_out = None
         self.hop_calls = 0
+        self.wide_calls = 0
         self.hop_armed = False
         self.rows = 0
         self.ctx = 0
@@ -81,7 +82,7 @@ class _State:
         import torch
 
         self.fwd += 1
-        self.inputs, self.outputs, self.hop_calls = [], {}, 0
+        self.inputs, self.outputs, self.hop_calls, self.wide_calls = [], {}, 0, 0
         hs = kwargs["hidden_states"]
         self.rows = int(hs.shape[0])
         md = kwargs.get("attn_metadata")
@@ -91,19 +92,24 @@ class _State:
         if self.fwd == 0:
             self._first()
         if not self.wrapped_op:
-            call = self.model.__dict__.get("_post_attn_hop")
-            if call is not None:
-                op = call.op
-
-                def counting(*a, **k):
-                    self.hop_calls += 1
-                    return op(*a, **k)
-
-                call.op = counting
+            # The 8-row hop's call and (S1b, multi_request_post_attention_hop) the 9..1024-row wide hop's call.
+            for attr, counter in (("_post_attn_hop", "hop_calls"), ("_wide_hop", "wide_calls")):
+                call = self.model.__dict__.get(attr)
+                if call is not None:
+                    self._count(call, counter)
             self.wrapped_op = True
         if ROLE == "replay":
             self.ref_in = torch.load(os.path.join(REF, f"in_f{self.fwd}.pt"), map_location="cpu")
             self.ref_out = torch.load(os.path.join(REF, f"out_f{self.fwd}_r{self.rank}.pt"), map_location="cpu")
+
+    def _count(self, call, counter):
+        op = call.op
+
+        def counting(*a, **k):
+            setattr(self, counter, getattr(self, counter) + 1)
+            return op(*a, **k)
+
+        call.op = counting
 
     def _first(self):
         import importlib
@@ -118,7 +124,8 @@ class _State:
                 for l in self.model.layers]
         info = {"rank": self.rank, "class": type(self.model).__name__, "plan": paths, "levers": levers,
                 "adp_grouped": sum(a for a, _ in attn), "group_join": sum(b for _, b in attn), "layers": len(attn),
-                "post_attn_hop": self.model.__dict__.get("_post_attn_hop") is not None}
+                "post_attn_hop": self.model.__dict__.get("_post_attn_hop") is not None,
+                "wide_hop": self.model.__dict__.get("_wide_hop") is not None}
         with open(os.path.join(DIR, f"plan_r{self.rank}.json"), "w") as f:
             json.dump(info, f)
 
@@ -126,7 +133,7 @@ class _State:
         import torch
 
         meta = {"fwd": self.fwd, "rows": self.rows, "ctx": self.ctx, "hop_armed": self.hop_armed,
-                "hop_calls": self.hop_calls}
+                "hop_calls": self.hop_calls, "wide_calls": self.wide_calls}
         with open(os.path.join(DIR, f"meta_r{self.rank}.jsonl"), "a") as f:
             f.write(json.dumps(meta) + "\n")
         if ROLE == "record":
