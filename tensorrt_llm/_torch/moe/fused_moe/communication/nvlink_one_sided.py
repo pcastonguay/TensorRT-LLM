@@ -51,6 +51,12 @@ from tensorrt_llm.math_utils import pad_up
 
 from .base import Communication
 
+
+def a2a_fold_prepare_enabled() -> bool:
+    """TLLM_MOE_A2A_FOLD_PREPARE=1 (default off): see moeA2AFoldPrepareEnabled() in moeAlltoAllOp.cpp."""
+    return os.environ.get("TLLM_MOE_A2A_FOLD_PREPARE") == "1"
+
+
 _CFT_DEFAULT_MAX_BATCH_FOR_DISPATCH = 128
 _CFT_MAX_BATCH_FOR_DISPATCH_ENV = "TRTLLM_MOE_A2A_CFT_MAX_BATCH_FOR_DISPATCH"
 # CFT combine wins at small/medium batch and ties/regresses at large batch, so it is gated by the
@@ -877,7 +883,8 @@ class NVLinkOneSided(Communication):
             can_use_cft_for_dispatch, payloads
         )
         expert_id_payload_index = len(payloads) - (2 if token_final_scales is not None else 1)
-        can_fuse_sanitize = can_use_cft_for_dispatch
+        # Fold-prepare (TLLM_MOE_A2A_FOLD_PREPARE=1): the fence dispatch kernel sanitizes as well.
+        can_fuse_sanitize = can_use_cft_for_dispatch or a2a_fold_prepare_enabled()
 
         eplb_local_stats = kwargs.get("eplb_local_stats")
         if eplb_local_stats is not None:

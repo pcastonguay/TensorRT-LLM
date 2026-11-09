@@ -207,7 +207,12 @@ struct MoeA2ADispatchParams
     // Cumulative counter baselines (regular device memory)
     uint64_t* cft_dispatch_counter_baseline; // [ep_size]
 
-    // Optional CFT dispatch-side expert-id sanitization.
+    // Fold-prepare (TLLM_MOE_A2A_FOLD_PREPARE=1, fence path only): no prepare-dispatch launch; the dispatch
+    // kernel's elected CTA advances flag_val to this round's combine value, resets the counters for the next
+    // round and (with sanitize_expert_ids) sanitizes the expert-id payload. See fold_dispatch_tail.
+    bool fold_prepare{false};
+
+    // Optional dispatch-side expert-id sanitization (CFT path, or the fence path under fold_prepare).
     bool sanitize_expert_ids;
     int expert_id_payload_index;
     int32_t invalid_expert_id;
@@ -294,6 +299,9 @@ struct MoeA2ACombineParams
     // When true, moe_a2a_combine_launch takes the CFT push+reduce path and the base fence
     // combine below is bypassed. The base fence combine is unaffected when false.
     bool use_cft_for_combine;
+    // Fold-prepare: the dispatch already advanced flag_val to this round's combine value, so prepare-combine
+    // does not bump it and is not launched at all when it has no payload work (prepare_num_tokens == 0).
+    bool fold_prepare{false};
     uint32_t cft_peer_le_ids[kMaxRanks];    // LE ID per target rank
     uint64_t cft_le_combine_payload_base;   // LE byte offset for combine payload (region C)
     uint64_t cft_le_combine_counter_base;   // LE byte offset for combine counters

@@ -469,7 +469,174 @@ __global__ void moeA2APrepareDispatchKernel(
 // Dispatch Kernels
 // ============================================================================
 
-template <int TOP_K, bool ENABLE_EPLB, bool ENABLE_RANK_MASK>
+// ----------------------------------------------------------------------------
+// Fold-prepare tail of the fence dispatch (TLLM_MOE_A2A_FOLD_PREPARE=1, default off).
+//
+// Removes two launches per round from the critical path and folds a third into this kernel:
+//   * moeA2APrepareDispatchKernel: its work (flag bump, zero send_counters / local_token_counter,
+//     mark the next recv_counters bank empty) is done by the elected last CTA at the END of the
+//     previous round's dispatch instead of in a separate kernel at the start of this round.
+//     moe_a2a_initialize leaves exactly that state (workspace zeroed, both banks -1), so the
+//     first round is the same as with the prepare kernel.
+//   * moeA2APrepareCombineKernel's flag bump: the elected CTA stores flag_val = dispatch value + 1,
+//     the value prepare-combine would have produced, so combine launches without it when the
+//     payload is already in the workspace (prepare_num_tokens == 0).
+//   * moeA2ASanitizeExpertIdsKernel: the whole elected CTA fills the invalid expert-id rows after
+//     the readiness wait, with the same predicate and values as the standalone kernel (as the CFT
+//     path already does).
+// The flag values and the parity banks are identical to the unfolded sequence (dispatch 2N+1,
+// combine 2N+2), so the received payloads, the sanitized expert ids and the combine output are
+// bit-identical; only the counter reset moves from the start of a round to the end of the previous one.
+// Requires the fence path, no rank mask; the op refuses other combinations.
+// ----------------------------------------------------------------------------
+template <int TOP_K>
+__device__ __forceinline__ void fold_store_invalid_expert_ids(int32_t* expert_ids, int32_t invalid_expert_id)
+{
+    if constexpr (TOP_K % 4 == 0)
+    {
+        int4 const invalid_ids = make_int4(invalid_expert_id, invalid_expert_id, invalid_expert_id, invalid_expert_id);
+        int4* expert_ids_vec = reinterpret_cast<int4*>(expert_ids);
+#pragma unroll
+        for (int k = 0; k < TOP_K / 4; ++k)
+        {
+            expert_ids_vec[k] = invalid_ids;
+        }
+    }
+    else
+    {
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k)
+        {
+            expert_ids[k] = invalid_expert_id;
+        }
+    }
+}
+
+template <int TOP_K, bool ENABLE_EPLB>
+__device__ __forceinline__ void fold_dispatch_tail(DispatchKernelPointers const& ptrs, int max_tokens_per_rank,
+    int local_num_tokens, int rank_id, int ep_size, int eplb_stats_num_experts)
+{
+    __shared__ int s_is_last;
+    if (threadIdx.x == 0)
+    {
+        int is_last = 1;
+        if (local_num_tokens != 0)
+        {
+            int cnt = atomicAdd(ptrs.local_token_counter, 1);
+            is_last = (cnt + 1 == local_num_tokens) ? 1 : 0;
+        }
+        s_is_last = is_last;
+    }
+    __syncthreads();
+    if (!s_is_last)
+    {
+        return;
+    }
+
+    // This round's dispatch flag value (what moeA2APrepareDispatchKernel would have stored).
+    uint32_t const expected_value = *ptrs.flag_val + 1U;
+    uint32_t const parity = round_parity(expected_value);
+    int lane_id = threadIdx.x % warpSize;
+
+    if (threadIdx.x / warpSize == 0)
+    {
+#pragma unroll 1
+        for (int target_rank = lane_id; target_rank < ep_size; target_rank += warpSize)
+        {
+            int send_count = ptrs.send_counters[target_rank];
+            ptrs.recv_counters[target_rank][parity * ep_size + rank_id] = send_count;
+        }
+
+        if constexpr (ENABLE_EPLB)
+        {
+#pragma unroll 1
+            for (int target_rank = 0; target_rank < ep_size; ++target_rank)
+            {
+                int* target_stats = ptrs.eplb_gathered_stats[target_rank];
+                for (int expert_id = lane_id; expert_id < eplb_stats_num_experts; expert_id += warpSize)
+                {
+                    target_stats[rank_id * eplb_stats_num_experts + expert_id] = ptrs.eplb_local_stats[expert_id];
+                }
+            }
+        }
+
+#if !DISABLE_SYNC_FOR_PROFILING
+#if TLLM_MOE_A2A_COMPILE_SM90
+        asm volatile("fence.release.sys;");
+#else
+        asm volatile("fence.acq_rel.sys;");
+#endif
+#pragma unroll 1
+        for (int target_rank = lane_id; target_rank < ep_size; target_rank += warpSize)
+        {
+            uint32_t* flag_addr = &ptrs.completion_flags[target_rank][rank_id];
+            asm volatile("st.relaxed.sys.u32 [%0], %1;" ::"l"(flag_addr), "r"(expected_value));
+        }
+
+#pragma unroll 1
+        for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
+        {
+            bool flag_set = false;
+            auto s = clock64();
+            do
+            {
+                uint32_t* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
+                uint32_t flag_value;
+                asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr));
+                flag_set = flag_value == expected_value;
+            } while (!flag_set && !check_timeout(s, ptrs.timeout_cycles));
+
+            if (__builtin_expect(!flag_set, 0))
+            {
+                printf("dispatch(fold): ---Rank %d timed out waiting for completion flag from rank %d\n", rank_id,
+                    peer_rank);
+                asm volatile("trap;");
+                return;
+            }
+        }
+        // The peers' recv_counters stores (released before their flag stores) are read below.
+#if TLLM_MOE_A2A_COMPILE_SM90
+        asm volatile("fence.acquire.sys;");
+#else
+        asm volatile("fence.acq_rel.sys;");
+#endif
+#endif // !DISABLE_SYNC_FOR_PROFILING
+    }
+    __syncthreads();
+
+    if (ptrs.sanitize_expert_ids)
+    {
+        // Same predicate / values as moeA2ASanitizeExpertIdsKernel.
+        int32_t* expert_ids = static_cast<int32_t*>(ptrs.recv_buffers[rank_id][ptrs.expert_id_payload_index]);
+        int const* round_recv_counters = ptrs.recv_counters[rank_id] + parity * ep_size;
+        int const total_tokens = ep_size * max_tokens_per_rank;
+        for (int tid = threadIdx.x; tid < total_tokens; tid += blockDim.x)
+        {
+            int const source_rank = tid / max_tokens_per_rank;
+            int const token_idx = tid % max_tokens_per_rank;
+            if (token_idx >= round_recv_counters[source_rank])
+            {
+                fold_store_invalid_expert_ids<TOP_K>(expert_ids + static_cast<size_t>(tid) * TOP_K,
+                    ptrs.invalid_expert_id);
+            }
+        }
+    }
+
+    // Next round's prepare-dispatch work (send_counters were read by warp 0 before the sync above).
+    for (int idx = threadIdx.x; idx < ep_size; idx += blockDim.x)
+    {
+        ptrs.send_counters[idx] = 0;
+        ptrs.recv_counters[rank_id][(parity ^ 1U) * ep_size + idx] = -1;
+    }
+    if (threadIdx.x == 0)
+    {
+        *ptrs.local_token_counter = 0;
+        // Combine value of this round (= what moeA2APrepareCombineKernel would have stored).
+        *ptrs.flag_val = expected_value + 1U;
+    }
+}
+
+template <int TOP_K, bool ENABLE_EPLB, bool ENABLE_RANK_MASK, bool FOLD = false>
 __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [local_num_tokens, TOP_K]
     const DispatchKernelPointers ptrs,                                      // Struct containing all kernel pointers
     int num_payloads,                                                       // Number of payloads
@@ -538,6 +705,14 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
 #if TLLM_MOE_A2A_COMPILE_SM90
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+
+    if constexpr (FOLD)
+    {
+        static_assert(!ENABLE_RANK_MASK, "fold-prepare dispatch has no rank-mask variant");
+        fold_dispatch_tail<TOP_K, ENABLE_EPLB>(
+            ptrs, max_tokens_per_rank, local_num_tokens, rank_id, ep_size, eplb_stats_num_experts);
+        return;
+    }
 
     bool is_first_warp = threadIdx.x / warpSize == 0;
     if (is_first_warp)
@@ -1234,6 +1409,13 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
         kernel_ptrs.expert_id_payload_index = params.expert_id_payload_index;
         kernel_ptrs.invalid_expert_id = params.invalid_expert_id;
     }
+    else if (params.fold_prepare)
+    {
+        TLLM_CHECK_WITH_INFO(!params.enable_rank_mask, "MoE A2A fold-prepare does not support the rank mask");
+        kernel_ptrs.sanitize_expert_ids = params.sanitize_expert_ids;
+        kernel_ptrs.expert_id_payload_index = params.expert_id_payload_index;
+        kernel_ptrs.invalid_expert_id = params.invalid_expert_id;
+    }
 
     // Copy active-rank bitmask into the kernel pointers struct
     for (int w = 0; w < kRankMaskWords; ++w)
@@ -1299,6 +1481,13 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
         SWITCH_BOOL(params.enable_rank_mask, ENABLE_RANK_MASK,
             {SWITCH_BOOL(params.enable_eplb, EPLB_STATS, SWITCH_TOP_K(params.top_k, TOP_K, {
                 auto kernel_fn = moeA2ADispatchKernel<TOP_K, EPLB_STATS, ENABLE_RANK_MASK>;
+                if constexpr (!ENABLE_RANK_MASK)
+                {
+                    if (params.fold_prepare)
+                    {
+                        kernel_fn = moeA2ADispatchKernel<TOP_K, EPLB_STATS, false, true>;
+                    }
+                }
                 launchWithPdlWhenEnabled("moeA2ADispatchKernel", kernel_fn, grid_size, kBlockSize, shared_bytes,
                     params.stream, params.token_selected_experts, kernel_ptrs, params.num_payloads,
                     params.max_tokens_per_rank, params.local_num_tokens, params.ep_rank, params.ep_size,
@@ -1701,7 +1890,7 @@ template <bool LOW_PRECISION, typename SrcT>
 __global__ void moeA2APrepareCombineKernel(uint8_t* recv_buffer_bytes, void const* source_payload,
     int elements_per_token, int ep_size, int max_tokens_per_rank, uint32_t* flag_val_ptr, int const* recv_counters,
     int source_stride_per_token, int workspace_stride_per_token, int prepare_first_token, int prepare_num_tokens,
-    uint8_t* region_c_base, int ep_rank)
+    uint8_t* region_c_base, int ep_rank, bool bump_flag)
 {
 #if TLLM_MOE_A2A_COMPILE_SM90
     cudaGridDependencySynchronize();
@@ -1710,7 +1899,8 @@ __global__ void moeA2APrepareCombineKernel(uint8_t* recv_buffer_bytes, void cons
 
     uint32_t const parity = round_parity(*flag_val_ptr);
     int const* const round_recv_counters = recv_counters + parity * ep_size;
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    // Under fold-prepare the dispatch already stored this round's combine flag value.
+    if (bump_flag && blockIdx.x == 0 && threadIdx.x == 0)
     {
         *flag_val_ptr = *flag_val_ptr + 1;
     }
@@ -2151,7 +2341,7 @@ void moe_a2a_prepare_combine_launch(MoeA2ACombineParams const& params)
                 recv_buffer_bytes, params.source_payload, params.elements_per_token, params.ep_size,
                 params.max_tokens_per_rank, params.flag_val, params.recv_counters, params.source_stride_per_token,
                 params.workspace_stride_per_token, params.prepare_first_token, params.prepare_num_tokens, region_c_base,
-                params.ep_rank);
+                params.ep_rank, !params.fold_prepare);
         });
     });
 }

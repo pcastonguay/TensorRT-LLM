@@ -24,9 +24,12 @@
 #include "tensorrt_llm/thop/thUtils.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <memory>
+#include <string>
 #include <torch/extension.h>
 #include <torch/types.h>
 #include <vector>
@@ -46,6 +49,26 @@ static std::atomic<bool> gInWarmup{false};
 void moeA2ASetWarmupOp(bool in_warmup)
 {
     gInWarmup.store(in_warmup, std::memory_order_relaxed);
+}
+
+// TLLM_MOE_A2A_FOLD_PREPARE=1 (default off): fold the prepare-dispatch / prepare-combine flag work and the
+// expert-id sanitize into the fence dispatch kernel (see fold_dispatch_tail). Read once per process so that
+// every dispatch / combine on every workspace uses the same mode (the fold resets the counters at the end
+// of a round, the unfolded path at the start of the next one; mixing them within a process is not allowed).
+// The Python side (NVLinkOneSided / MoeAlltoAll) reads the same variable to pass the sanitize options.
+static bool moeA2AFoldPrepareEnabled()
+{
+    static bool const enabled = []
+    {
+        char const* v = std::getenv("TLLM_MOE_A2A_FOLD_PREPARE");
+        bool const on = v != nullptr && std::string(v) == "1";
+        if (on)
+        {
+            std::fprintf(stderr, "[moe_a2a] fold_prepare ON (no prepare-dispatch/-combine launches, sanitize in dispatch)\n");
+        }
+        return on;
+    }();
+    return enabled;
 }
 
 static constexpr size_t CACHELINE_ALIGNMENT = 128;
@@ -688,9 +711,16 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
         }
     }
     params.use_cft_counted_writes = useCftCountedWrites;
-    // Fused sanitization is a CFT dispatch optimisation; the fence path uses the standalone
-    // moe_a2a_sanitize_expert_ids op instead, so these options are ignored without CFT.
-    params.sanitize_expert_ids = useCftCountedWrites && sanitizeExpertIds;
+    params.fold_prepare = moeA2AFoldPrepareEnabled();
+    if (params.fold_prepare)
+    {
+        TORCH_CHECK(!useCftCountedWrites && !enableRankMask,
+            "TLLM_MOE_A2A_FOLD_PREPARE=1 needs the fence dispatch without the rank mask "
+            "(CFT counted writes / rank mask requested)");
+    }
+    // Fused sanitization: CFT dispatch, or the fence dispatch under fold-prepare. Otherwise the
+    // standalone moe_a2a_sanitize_expert_ids op runs, so these options are ignored.
+    params.sanitize_expert_ids = (useCftCountedWrites || params.fold_prepare) && sanitizeExpertIds;
     params.expert_id_payload_index = expertIdPayloadIdx;
     params.invalid_expert_id = invalidExpertId;
 
@@ -738,8 +768,12 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     params.timeout_cycles
         = tensorrt_llm::kernels::moe_comm::moeA2AGetTimeoutCycles(gInWarmup.load(std::memory_order_relaxed));
 
-    // Prepare for dispatch (zero counters/indices and increment flag_val)
-    moe_a2a_prepare_dispatch_launch(params);
+    // Prepare for dispatch (zero counters/indices and increment flag_val). Under fold-prepare the
+    // previous round's dispatch already did this work at its end.
+    if (!params.fold_prepare)
+    {
+        moe_a2a_prepare_dispatch_launch(params);
+    }
 
     // Launch the dispatch kernel
     moe_a2a_dispatch_launch(params);
@@ -992,7 +1026,19 @@ torch::Tensor moeA2ACombineOp(torch::Tensor const& payload, int64_t localNumToke
     params.timeout_cycles
         = tensorrt_llm::kernels::moe_comm::moeA2AGetTimeoutCycles(gInWarmup.load(std::memory_order_relaxed));
 
-    moe_a2a_prepare_combine_launch(params);
+    params.fold_prepare = moeA2AFoldPrepareEnabled();
+    if (params.fold_prepare)
+    {
+        TORCH_CHECK(!params.use_cft_for_combine && !enableRankMask,
+            "TLLM_MOE_A2A_FOLD_PREPARE=1 needs the fence combine without the rank mask "
+            "(CFT counted writes / rank mask requested)");
+    }
+    // Under fold-prepare the dispatch already stored the combine flag value; prepare-combine then
+    // only runs for payload work.
+    if (!params.fold_prepare || params.prepare_num_tokens > 0)
+    {
+        moe_a2a_prepare_combine_launch(params);
+    }
 
     // CFT combine push: processing rank pushes results back to originating rank's LE.
     if (params.use_cft_for_combine)

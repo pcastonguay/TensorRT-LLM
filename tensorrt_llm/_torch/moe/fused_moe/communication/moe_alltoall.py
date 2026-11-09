@@ -61,6 +61,13 @@ def get_force_cft() -> bool | None:
     return None
 
 
+def a2a_fold_prepare_enabled() -> bool:
+    """TLLM_MOE_A2A_FOLD_PREPARE=1 (default off): the C++ fence dispatch folds the prepare kernels and
+    the expert-id sanitize (moe_a2a_dispatch then needs the sanitize options instead of a separate
+    moe_a2a_sanitize_expert_ids call). Same parse as moeA2AFoldPrepareEnabled() in moeAlltoAllOp.cpp."""
+    return os.environ.get("TLLM_MOE_A2A_FOLD_PREPARE") == "1"
+
+
 def resolve_can_use_cft(can_use_cft_counted_writes: bool) -> bool:
     """Apply the TRTLLM_MOE_A2A_FORCE_CFT override to a caller's request.
 
@@ -581,7 +588,8 @@ class MoeAlltoAll:
             assert eplb_local_stats.size(
                 0
             ) == self.eplb_stats_num_experts, "eplb_local_stats size must match eplb_stats_num_experts"
-        can_fuse_sanitize = (can_use_cft_for_dispatch
+        can_fuse_sanitize = ((can_use_cft_for_dispatch
+                              or a2a_fold_prepare_enabled())
                              and invalid_token_expert_id is not None
                              and expert_id_payload_index is not None)
 
