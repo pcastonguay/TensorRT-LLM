@@ -39,7 +39,7 @@ VOCAB = 202048
 HIDDEN = 8192
 K = 16
 DRAFT_M, DRAFT_CAP = 0.1767766952966369, 20.0
-ROWS = (8, 56, 64, 128, 224, 256, 384)
+ROWS = (8, 16, 32, 56, 64, 112, 128, 129, 136, 168, 192, 200, 224, 256, 288, 320, 336, 384)
 DEV = "cuda"
 
 
@@ -147,15 +147,17 @@ def test_d1_cap_and_topk_bitwise(weight, rows):
         got_v, got_i = _merge(locs)
         ties = int(sum(int(torch.unique(ref_v[i]).numel() < K) for i in range(rows)))
         print(f"[d1d2] D1 topk rows {rows} forced {forced}: rows with ties in the top-{K} {ties}/{rows}")
-        # Values: bitwise, order included. Ids: the same set per row and each id carries its value; the order of
-        # equal values is CUDA topk's own (it changes with the row count: lowest id first up to 128 rows here, not
-        # above), so only the first-place-in-tie order is reported, not asserted. The drafts are checked below.
-        assert torch.equal(got_v, ref_v)
-        assert torch.equal(torch.sort(got_i, -1).values, torch.sort(ref_i, -1).values)
-        assert torch.equal(f.gather(-1, got_i), ref_v)
+        # Bitwise: values, ids AND order (ties included) at every row count.
         order = int((got_i != ref_i).any(-1).sum())
         print(f"[d1d2] D1 topk rows {rows} forced {forced}: rows whose tied candidates are ordered differently "
               f"{order}/{rows}")
+        assert torch.equal(got_v, ref_v)
+        assert torch.equal(got_i, ref_i)
+        # The selection stage: stock_selection on the ascending-id candidate superset == CUDA topk(sorted=False).
+        uv, ui = torch.topk(f, K, dim=-1, sorted=False)
+        cand_i = torch.sort(torch.topk(f, 4 * K, dim=-1).indices, dim=-1).values
+        sv, si = draft_head.stock_selection(f.gather(-1, cand_i), cand_i.float(), K)
+        assert torch.equal(si.long(), ui) and torch.equal(sv, uv)
 
 
 def test_d1_compact_argmax_cuda():
@@ -171,7 +173,7 @@ def test_d1_compact_argmax_cuda():
         assert torch.equal(draft_head.compact_argmax(ids, scores), torch.argmax(row, dim=-1))
 
 
-@pytest.mark.parametrize("rows", (56, 224, 336))
+@pytest.mark.parametrize("rows", (56, 112, 168, 224, 280, 336, 385))
 def test_d1_drafts_end_to_end(weight, rows):
     from tensorrt_llm._torch.models.modeling_dflash import DFlash2CandidateSelector, dflash2_walk_candidate_paths
 
@@ -200,7 +202,7 @@ def test_d1_drafts_end_to_end(weight, rows):
     # D1.
     v, i = _merge([_draft_transform(sh) for sh in shards])
     i, v = i.view(B, KD, K), v.view(B, KD, K)
-    assert torch.equal(v, uv) and torch.equal(torch.sort(i, -1).values, torch.sort(ci, -1).values)
+    assert torch.equal(v, uv) and torch.equal(i, ci)  # candidates bitwise, order included
     realized2 = dflash2_walk_candidate_paths(i, sel(i, v, hid, anchors))
     got = draft_head.compact_argmax(i, realized2.to(torch.float32)).int()
     # Also the built-in statements on D1's candidates (isolates compact_argmax from the candidate order).

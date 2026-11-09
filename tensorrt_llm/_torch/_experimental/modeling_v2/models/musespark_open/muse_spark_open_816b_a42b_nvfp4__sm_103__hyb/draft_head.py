@@ -28,8 +28,9 @@ Numerics (claimed bitwise; verified by the device test ``test_mso_hyb_draft_head
   first), and sorts the k selected values with a sort that is a function of that index-ordered sequence. Every
   element of the full row's top-k is in its shard's top-k under the same order, so the ``t * k`` candidates in
   ascending vocabulary order contain the row's top-k, and the merge ``torch.topk`` sees exactly the sequence the full
-  row's selection produced (greater values in index order, then the k-th's ties in index order) and sorts it the same
-  way: the same values, ids and order, ties included;
+  row's selection produced (greater values in index order, then the k-th's ties in index order); the merge builds
+  that sequence explicitly (``stock_order_topk``) and runs the stock sort stage on it: the same values, ids and order,
+  ties included, at every row count;
 * argmax: ``torch.argmax`` returns the first maximal index (NaN counts as maximal). In the built-in row everything
   but the candidates is ``-inf``, so the row's argmax is the first maximal candidate in vocabulary order -- or index
   0 when every candidate is ``-inf`` (then the whole row is ``-inf``).
@@ -67,9 +68,58 @@ def merge_topk(
     cand_values = gathered[..., :k].transpose(0, 1).reshape(rows, group_size * k)
     cand_ids = gathered[..., k:].transpose(0, 1).reshape(rows, group_size * k)
     if values.dtype != torch.float32:
-        cand_values = cand_values.to(values.dtype)
-    top_values, pos = torch.topk(cand_values, k, dim=-1)
-    return top_values, cand_ids.gather(-1, pos).to(torch.long)
+        raise RuntimeError(f"{TAG} draft_topk: shard logits are {values.dtype}, the stock-order merge needs FP32")
+    return stock_order_topk(cand_values, cand_ids, k)
+
+
+_U32 = 0xFFFFFFFF
+_SIGN = 0x80000000
+
+
+def radix_key(values: torch.Tensor) -> torch.Tensor:
+    """CUDA topk's ordering key of FP32 ``values`` (``TopKTypeConfig<float>::convert``) as int64.
+
+    Positive floats get the sign bit set, negative floats are bit-inverted, NaN maps to the maximum: so ``-0.0`` sorts
+    below ``+0.0`` and NaN above everything, exactly as the selection kernels compare.
+    """
+    bits = values.contiguous().view(torch.int32).to(torch.int64) & _U32
+    key = torch.where(bits >= _SIGN, bits ^ _U32, bits ^ _SIGN)
+    return torch.where(values != values, torch.full_like(key, _U32), key)
+
+
+def stock_selection(cand_values: torch.Tensor, cand_ids: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The sequence CUDA ``torch.topk``'s selection kernel writes for the full row, from an ascending-id superset.
+
+    Every candidate whose radix key is above the k-th's, in candidate (= id) order, then the k-th's ties in id order
+    until k are written. ``(values [rows, k], ids [rows, k])``.
+    """
+    rows = int(cand_values.shape[0])
+    key = radix_key(cand_values)
+    kth = torch.topk(key, k, dim=-1).values[:, k - 1 : k]
+    greater = key > kth
+    equal = key == kth
+    n_greater = greater.sum(-1, keepdim=True)
+    pos = torch.where(greater, greater.cumsum(-1) - 1, n_greater + equal.cumsum(-1) - 1)
+    pos = torch.where((greater | equal) & (pos < k), pos, torch.full_like(pos, k))  # slot k: discarded
+    seq_values = cand_values.new_empty((rows, k + 1)).scatter_(-1, pos, cand_values)[:, :k].contiguous()
+    seq_ids = cand_ids.new_empty((rows, k + 1)).scatter_(-1, pos, cand_ids)[:, :k].contiguous()
+    return seq_values, seq_ids
+
+
+def stock_order_topk(cand_values: torch.Tensor, cand_ids: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``torch.topk(full_row, k)`` (largest, sorted, CUDA) from a candidate superset laid out in ascending id order.
+
+    CUDA ``torch.topk`` (torch 2.14, ``TensorTopK.cu``) runs in two stages, both independent of the row count
+    (checked on GB300: batch == single-row results, sorted == re-sort of ``sorted=False``, 1..384
+    rows): the selection kernel (``sbtopk`` / ``mbtopk``) writes ``stock_selection``'s sequence, then the sort stage
+    (``sortKeyValueInplace`` -> ``SmallBitonicSort`` for k <= 32) permutes it by value. Here the sequence is built
+    explicitly and ``torch.sort(descending, unstable)`` runs the same ``SmallBitonicSort`` on it. A ``torch.topk``
+    over the candidates is not used: its own selection sequence need not be the full row's (hyb3-draft D1's merge
+    ordered ties differently above 128 rows).
+    """
+    seq_values, seq_ids = stock_selection(cand_values, cand_ids, k)
+    top_values, order = torch.sort(seq_values, dim=-1, descending=True)
+    return top_values, seq_ids.gather(-1, order).to(torch.long)
 
 
 def compact_argmax(candidate_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:

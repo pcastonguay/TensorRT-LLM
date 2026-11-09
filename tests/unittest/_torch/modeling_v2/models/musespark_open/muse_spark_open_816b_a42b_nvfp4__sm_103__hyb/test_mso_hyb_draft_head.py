@@ -101,6 +101,54 @@ def test_merge_topk_distinct_values_match_torch_topk():
         assert torch.equal(values, tv) and torch.equal(ids, ti)
 
 
+def _py_radix_key(v: float) -> int:
+    import struct
+
+    if v != v:
+        return 0xFFFFFFFF
+    bits = struct.unpack("<I", struct.pack("<f", v))[0]
+    return bits ^ 0xFFFFFFFF if bits & 0x80000000 else bits ^ 0x80000000
+
+
+def _py_selection(values, ids, k):
+    """CUDA topk's selection sequence, from TensorTopK.cu read literally: keys above the k-th's in index order, then
+    the k-th's ties in index order until k."""
+    keys = [_py_radix_key(v) for v in values]
+    kth = sorted(keys, reverse=True)[k - 1]
+    seq = [i for i, key in enumerate(keys) if key > kth]
+    seq += [i for i, key in enumerate(keys) if key == kth][: k - len(seq)]
+    return [values[i] for i in seq], [ids[i] for i in seq]
+
+
+def test_radix_key_orders_like_the_cuda_selection():
+    vals = torch.tensor([float("-inf"), -3.5, -0.0, 0.0, 1e-30, 2.0, float("inf"), float("nan")])
+    keys = draft_head.radix_key(vals).tolist()
+    assert keys == [_py_radix_key(v) for v in vals.tolist()]
+    assert keys == sorted(keys) and len(set(keys)) == len(keys)  # -0.0 below +0.0, NaN on top
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_stock_selection_is_the_cuda_selection_sequence(seed):
+    g = torch.Generator().manual_seed(seed)
+    rows, width, k = 40, 64, 16
+    x = (torch.randn(rows, width, generator=g) * 2).to(torch.bfloat16).float()  # BF16 grid: dense ties
+    x[0] = 1.0  # all tied
+    x[1, ::5] = x[1].max()  # ties of the maximum
+    x[2, 10:30] = -0.0
+    x[2, 30:50] = 0.0
+    x[3, 7] = float("nan")
+    x[3, 40] = float("nan")
+    x[4, :] = float("-inf")
+    x[5, :50] = float("-inf")
+    ids = torch.sort(torch.randperm(1 << 20, generator=g)[: rows * width].view(rows, width), -1).values.float()
+    sv, si = draft_head.stock_selection(x, ids, k)
+    for r in range(rows):
+        rv, ri = _py_selection(x[r].tolist(), ids[r].tolist(), k)
+        got_v = sv[r].tolist()
+        assert [_py_radix_key(v) for v in got_v] == [_py_radix_key(v) for v in rv], r  # bitwise incl. -0.0 / NaN
+        assert si[r].tolist() == ri, r
+
+
 def _full_row_argmax(candidate_ids, scores, vocab):
     row = torch.full((*candidate_ids.shape[:-1], vocab), float("-inf"))
     row.scatter_(-1, candidate_ids, scores)
