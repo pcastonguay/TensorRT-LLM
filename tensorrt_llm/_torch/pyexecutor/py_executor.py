@@ -55,6 +55,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import \
     host_profiler_context
 
+from .. import adp_groups
 from ..disaggregation.base.transfer import get_unique_rid
 from ..disaggregation.kv_cache_transceiver import KvCacheTransceiver
 from ..disaggregation.orchestration.admission import \
@@ -418,6 +419,11 @@ class PyExecutor:
     # step's forward is launched (RuntimeHooks.defer_gen_reuse_commit, or
     # TRTLLM_DEFER_GEN_REUSE_COMMIT=1).
     _defer_gen_reuse_commit = False
+    # Attention-DP groups (adp_groups): stock defaults (no groups); __init__ sets them from
+    # TRTLLM_ADPTP_ATTN_TP. Class-level so executors built without __init__ stay stock.
+    _adp_group_tp = 1
+    _adp_dp_rank = 0
+    _adp_group_check = False
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
     # If the number of micro batches is too small, the executor will spend too much time in synchronization.
@@ -547,6 +553,15 @@ class PyExecutor:
         self.scheduler = scheduler
         self.enable_attention_dp = model_engine.enable_attention_dp
         self.dist = dist
+        # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP): the router routes to groups of
+        # _adp_group_tp ranks, every rank of a group admits and schedules the same requests, and only the
+        # group's first rank returns their responses. 1 = stock attention DP (or none).
+        self._adp_group_tp = (adp_groups.group_attn_tp(dist.mapping)
+                              if self.enable_attention_dp else 1)
+        self._adp_dp_rank = (adp_groups.dp_rank(dist.mapping)
+                             if self.enable_attention_dp else 0)
+        self._adp_group_check = (self._adp_group_tp > 1
+                                 and adp_groups.check_enabled())
         self.sampler = sampler
         # Opt-in in-graph sampling: let the engine sample inside its forward CUDA
         # graph. The sampler resolves each batch to a tier and stages the
@@ -816,6 +831,12 @@ class PyExecutor:
             attention_dp_config=self.llm_args.attention_dp_config,
             async_transfer_manager=self.async_transfer_manager,
         )
+        if self._adp_group_tp > 1:
+            # Attention-DP groups route over one collapsed state per group; only the group-safe routers
+            # (adp_groups.GROUP_SAFE_ROUTERS) index their tables by group.
+            why = adp_groups.router_mismatch(type(self.adp_router).__name__)
+            if why is not None:
+                raise ValueError(f"{adp_groups.ENV}={self._adp_group_tp}: {why}")
 
         self.previous_batch: Optional[BatchState] = None
         self.has_previous_draft_tokens = False
@@ -3823,8 +3844,28 @@ class PyExecutor:
         # For bs == 1, we cannot pad dummy request to make the batch non-empty since it will cause the batch size to be 2.
         # 1 for dummy request, 1 for the yet-to-complete but not-yet-updated request.
         if self.enable_attention_dp:
-            tp_batch_sizes = self.dist.tp_allgather_int64(
-                [scheduled_batch.batch_size])[:, 0].tolist()
+            # getattr: stand-in executors that bind this method see stock ADP.
+            if getattr(self, "_adp_group_check", False):
+                # Attention-DP groups: every rank of a group must have scheduled the same batch (same requests,
+                # same tokens); a divergence would silently corrupt the group's tensor-parallel attention.
+                gathered = self.dist.tp_allgather_int64([
+                    scheduled_batch.batch_size,
+                    adp_groups.batch_signature(
+                        (req.py_request_id, req.get_num_tokens(0),
+                         int(req.get_last_tokens(0)))
+                        for req in scheduled_batch.all_requests())
+                ])
+                tp_batch_sizes = gathered[:, 0].tolist()
+                bad = adp_groups.diverged_groups(gathered[:, 1].tolist(),
+                                                 self._adp_group_tp)
+                if bad:
+                    raise RuntimeError(
+                        f"attention-DP groups {bad} scheduled different batches on their ranks "
+                        f"({adp_groups.ENV}={self._adp_group_tp}); signatures {gathered[:, 1].tolist()}"
+                    )
+            else:
+                tp_batch_sizes = self.dist.tp_allgather_int64(
+                    [scheduled_batch.batch_size])[:, 0].tolist()
             can_queue = 0 not in tp_batch_sizes
             can_queue_this_rank = scheduled_batch.batch_size > 0
         else:
@@ -6247,7 +6288,9 @@ class PyExecutor:
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
         if self.enable_attention_dp:
-            return self.dist.tp_size * self.max_num_active_requests
+            # Per attention-DP rank, or per attention group (adp_groups).
+            return (self.dist.tp_size // getattr(self, "_adp_group_tp", 1) *
+                    self.max_num_active_requests)
         return (self.max_num_active_requests +
                 getattr(self, "disagg_gen_prefetch_requests", 0))
 
@@ -6387,7 +6430,9 @@ class PyExecutor:
         if (self.is_benchmark_disagg and self._benchmark_fill_phase_active
                 and not self.is_warmup):
             if self._fill_admit_cap == 0:
-                self._fill_admit_cap = self.dist.tp_size
+                # One per attention-DP rank (per attention group, adp_groups).
+                self._fill_admit_cap = (self.dist.tp_size //
+                                        getattr(self, "_adp_group_tp", 1))
             else:
                 self._fill_admit_cap = min(self._fill_admit_cap * 2,
                                            admission_capacity)
@@ -6443,17 +6488,23 @@ class PyExecutor:
                         prev_device_step_time_ms=record.
                         prev_device_step_time_ms,
                         gpu_forward_time_ms=record.gpu_forward_time_ms)
+            # Attention-DP groups: route and admit over one state per group (its first rank's; the ranks of a
+            # group hold the same requests), re-keyed to group indices (the routers key their output by
+            # state.rank). Stock attention DP: the gathered list unchanged.
+            route_states = adp_groups.route_states(all_rank_states,
+                                                   self._adp_group_tp)
             all_ranks_num_active_requests = [
-                s.num_active_requests for s in all_rank_states
+                s.num_active_requests for s in route_states
             ]
             total_num_active_requests = sum(all_ranks_num_active_requests)
             total_num_live_requests = total_num_active_requests + sum(
-                s.num_retiring_requests for s in all_rank_states)
+                s.num_retiring_requests for s in route_states)
         else:
             total_num_active_requests = len(active_requests)
             total_num_live_requests = total_num_active_requests
             all_ranks_num_active_requests = None
             all_rank_states = None
+            route_states = None
 
         # 2. Fetch and enqueue to waiting queue
         self._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests)
@@ -6478,9 +6529,10 @@ class PyExecutor:
 
             all_ranks_new_requests, self.expected_num_active_requests = \
                 self.adp_router.route_requests(
-                    all_rank_states, new_requests,
+                    route_states, new_requests,
                     self.max_num_active_requests)
-            new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
+            new_requests_cur_rank = all_ranks_new_requests[
+                self._adp_dp_rank if self._adp_group_tp > 1 else self.dist.tp_rank]
 
             all_new_flat = [
                 req for reqs in all_ranks_new_requests.values() for req in reqs
@@ -8703,6 +8755,12 @@ class PyExecutor:
             return
 
         if self.enable_attention_dp and self.dist.world_size != 1:
+            group_tp = getattr(self, "_adp_group_tp", 1)
+            if (group_tp > 1 and getattr(self, "_adp_dp_rank", 0) * group_tp
+                    != self.dist.tp_rank):
+                # Attention-DP groups: the group's other ranks produced the same responses; only its first rank
+                # delivers them (each rank still enters the collective).
+                responses = []
             if not self.gather_all_responses:
                 responses_list = self.dist.tp_gather(responses)
             else:

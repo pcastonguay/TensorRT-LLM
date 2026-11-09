@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
 
+from ... import adp_groups
 from ..llm_request import LlmRequestState
 
 if TYPE_CHECKING:
@@ -569,11 +570,16 @@ class KVCacheAwareADPRouter(ADPRouter):
         self.match_rate_threshold = match_rate_threshold
         self.fair_share_multiplier = fair_share_multiplier
         self._all_ranks_prefix_matches: List[Dict[int, int]] = []
-        # Cold-start warmup: ranks not yet targeted through this router.
+        # Attention-DP groups (adp_groups): route over groups; 1 = stock.
+        self._group_tp = adp_groups.group_attn_tp(getattr(self.dist, "mapping", None))
+        # Cold-start warmup: ranks (groups) not yet targeted through this router.
         # Empty set disables warmup; see ``route_requests``.
-        self._pending_warmup_ranks: Set[int] = (
-            set(range(self.dist.mapping.dp_size)) if cold_start_warmup else set()
+        n_units = (
+            adp_groups.dp_size(self.dist.mapping)
+            if self._group_tp > 1
+            else self.dist.mapping.dp_size
         )
+        self._pending_warmup_ranks: Set[int] = set(range(n_units)) if cold_start_warmup else set()
         # Requests still sending KV to GEN are invisible in active_requests;
         # when ``account_for_in_transfer`` is True, fold them back in via the
         # transfer manager (see create_rank_state). Disabled by default
@@ -646,6 +652,9 @@ class KVCacheAwareADPRouter(ADPRouter):
 
         all_data = self.dist.tp_allgather(local_matches)
 
+        if self._group_tp > 1:
+            # One table per group (its first rank's), indexed like the group route states.
+            all_data = adp_groups.collapse(list(all_data), self._group_tp)
         self._all_ranks_prefix_matches = []
         for rank_data in all_data:
             matches: Dict[int, int] = {}
