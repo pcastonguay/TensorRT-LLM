@@ -47,9 +47,10 @@ def run_single_rank(world, func, *args):
     torch.cuda.set_device(rank)
     try:
         return func(world, rank, *args)
-    except Exception:
+    except Exception as exc:
         traceback.print_exc()
-        raise
+        # Re-raised as plain text: an exception holding an unpicklable object cannot travel back to the parent.
+        raise RuntimeError(f"rank {rank}: {exc!r}\n{traceback.format_exc()}") from None
 
 
 def _view(world, rank):
@@ -223,8 +224,9 @@ def run_no_world_split_and_wide_hop(world, rank):
     and 512-row transports is bitwise the built-in pair's arithmetic."""
     import importlib
 
-    from tensorrt_llm._torch.distributed import ops as dist_ops
-
+    # By module name: a code object naming ``ops`` makes cloudpickle ship ``torch.ops`` with the function (it treats
+    # every imported ``torch.<name>`` whose name the code mentions as a dependency), which does not pickle.
+    dist_ops = importlib.import_module("tensorrt_llm._torch.distributed.ops")
     _, view = _view(world, rank)
     hop = importlib.import_module(f"{TEP}.ops.allreduce.post_attn_hop")
     wide = importlib.import_module(f"{TEP}.ops.allreduce.post_attn_hop_wide")
