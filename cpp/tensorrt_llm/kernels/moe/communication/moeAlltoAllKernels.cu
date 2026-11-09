@@ -2157,6 +2157,9 @@ __global__ void moeA2ACombineKernel(
 // PASSES * top_k <= 32 (raw registers), ep_size <= 32; anything else runs the standard kernel.
 // ============================================================================
 
+// Largest block the eager kernel is compiled for (__launch_bounds__: <= 128 registers per thread at 512 threads).
+constexpr int kEagerMaxBlock = 512;
+
 // Scalar copy of vectorized_combine_impl's per-element top-k reduction tree (same pairs, same order).
 template <int TOP_K>
 __device__ __forceinline__ float eager_topk_tree(float (&v)[TOP_K])
@@ -2259,8 +2262,9 @@ __device__ __forceinline__ float eager_topk_tree(float (&v)[TOP_K])
 }
 
 template <typename T, int TOP_K, int PASSES>
-__global__ void moeA2ACombineEagerKernel(const CombineKernelPointers ptrs, int max_tokens_per_rank,
-    int elements_per_token, int local_num_tokens, int rank_id, int ep_size, int stride_per_token, bool early_trigger)
+__global__ void __launch_bounds__(kEagerMaxBlock) moeA2ACombineEagerKernel(const CombineKernelPointers ptrs,
+    int max_tokens_per_rank, int elements_per_token, int local_num_tokens, int rank_id, int ep_size,
+    int stride_per_token, bool early_trigger)
 {
     using flashinfer::vec_t;
     constexpr int kVec = 16;
@@ -2314,7 +2318,7 @@ __global__ void moeA2ACombineEagerKernel(const CombineKernelPointers ptrs, int m
 
     // This token's routes: pending bit k = route k still to be pulled.
     int target_rank[TOP_K];
-    uint8_t const* src_row[TOP_K];
+    int send_index[TOP_K];
     uint32_t pending = 0U;
     uint32_t used = 0U;
     if (local_num_tokens > 0)
@@ -2325,14 +2329,9 @@ __global__ void moeA2ACombineEagerKernel(const CombineKernelPointers ptrs, int m
             int const tr = ptrs.topk_target_ranks[local_token_idx * TOP_K + k];
             int const dst_idx = ptrs.topk_send_indices[local_token_idx * TOP_K + k];
             target_rank[k] = tr;
-            src_row[k] = nullptr;
+            send_index[k] = dst_idx;
             if (dst_idx >= 0)
             {
-                size_t const base_token
-                    = (static_cast<size_t>(rank_id) * static_cast<size_t>(max_tokens_per_rank)
-                          + static_cast<size_t>(dst_idx))
-                    * static_cast<size_t>(stride_per_token);
-                src_row[k] = static_cast<uint8_t const*>(ptrs.recv_buffers[tr][0]) + base_token;
                 pending |= 1U << k;
                 used |= 1U << k;
             }
@@ -2405,13 +2404,18 @@ __global__ void moeA2ACombineEagerKernel(const CombineKernelPointers ptrs, int m
         {
             if (((pending >> k) & 1U) && ((ready >> target_rank[k]) & 1U))
             {
+                // Same address as vectorized_combine_impl: peer's region, row (rank_id, send index).
+                uint8_t const* src_row = static_cast<uint8_t const*>(ptrs.recv_buffers[target_rank[k]][0])
+                    + (static_cast<size_t>(rank_id) * static_cast<size_t>(max_tokens_per_rank)
+                          + static_cast<size_t>(send_index[k]))
+                        * static_cast<size_t>(stride_per_token);
 #pragma unroll
                 for (int p = 0; p < PASSES; ++p)
                 {
                     int const offset = (threadIdx.x + p * blockDim.x) * kVec;
                     if (offset < size_per_token)
                     {
-                        raw[p][k].load(reinterpret_cast<T const*>(src_row[k] + offset));
+                        raw[p][k].load(reinterpret_cast<T const*>(src_row + offset));
                     }
                 }
                 pending &= ~(1U << k);
@@ -2888,6 +2892,8 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
             refuse = "payload dtype (BF16 / FP16 only)";
         else if (row_bytes % 16 != 0 || params.reduce_stride_per_token % 16 != 0)
             refuse = "row not 16-byte vectorizable";
+        else if (kBlockSize > kEagerMaxBlock)
+            refuse = "combine block size > 512";
         else if (passes > 4)
             refuse = "more than 4 vector passes per thread";
         else if (params.top_k > 10 || passes * params.top_k > 32)
