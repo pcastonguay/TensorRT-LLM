@@ -129,16 +129,21 @@ def test_install_shards_and_partials_sum_to_replicated():
             assert mlp.down_proj.all_reduce is o_reduces[index]
             assert mlp.down_proj.reduce_output
             assert layer.disable_mlp_allreduce is False
-            mlp.gate_up_proj.create_weights()
-            mlp.down_proj.create_weights()
             gate, up, down = full_weights(index)
-            mlp.gate_up_proj.load_weights([{"weight": gate}, {"weight": up}])
-            mlp.down_proj.load_weights([{"weight": down}])
-            w = mlp.gate_up_proj.weight.detach()
+            # The slices the loader takes for this rank (``load_weights_fused_gate_up_helper`` / the ROW load; the
+            # CPU harness has no device to copy them to).
+            cpu = torch.device("cpu")
+            w = torch.cat(
+                [
+                    mlp.gate_up_proj.load_shard({"weight": gate}, "weight", device=cpu, name="gate"),
+                    mlp.gate_up_proj.load_shard({"weight": up}, "weight", device=cpu, name="up"),
+                ]
+            )
+            d = mlp.down_proj.load_shard({"weight": down}, "weight", device=cpu)
             n = INTER // T
+            assert tuple(w.shape) == (2 * n, HIDDEN) and tuple(d.shape) == (HIDDEN, n)
             assert torch.equal(w[:n], gate[rank * n : (rank + 1) * n])
             assert torch.equal(w[n:], up[rank * n : (rank + 1) * n])
-            d = mlp.down_proj.weight.detach()
             assert torch.equal(d, down[:, rank * n : (rank + 1) * n])
             partial_sums[index] += (F.silu(x @ w[:n].T) * (x @ w[n:].T)) @ d.T
     for index in range(LAYERS):
