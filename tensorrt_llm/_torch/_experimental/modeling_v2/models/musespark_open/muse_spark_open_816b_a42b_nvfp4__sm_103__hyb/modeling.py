@@ -113,6 +113,11 @@ def unpool_rows_on() -> bool:
     return not _switches.disabled(_switches.HYB_UNPOOL_ROWS)
 
 
+def vocab_head_on() -> bool:
+    """E3 (``vocab_head.py``) is switched on: default off, ``TRTLLM_MSO_ENABLE_HYB_VOCAB_HEAD=1`` turns it on."""
+    return _switches.enabled(_switches.HYB_VOCAB_HEAD)
+
+
 def hyb_compositions(mnnvl_o_proj: bool = True, s1=None):
     """The hybrid's compositions (``levers.compositions`` over the TEP ``TARGET_PATHS``); ``s1`` defaults to the
     switched-on S1 levers (``s1_levers``)."""
@@ -397,6 +402,7 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         self._plan = plan
         self._mapping = view
         self._group_view = view
+        self._hyb_world = world
         # S0: no executor hooks (runtime.py refuses attention DP).
         self._runtime_hooks = None
         # F4: the group's communicator, made once here (a world-wide collective every rank reaches right after the
@@ -490,4 +496,23 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         plan = self._plan
         if plan and plan.enabled("attention_output_into_hop"):
             _tep_layers.verify_direct_publish(self.llm.model)
+        self._install_vocab_head()
         return result
+
+    def _install_vocab_head(self) -> str:
+        """E3 (``TRTLLM_MSO_ENABLE_HYB_VOCAB_HEAD=1``, default off): split the loaded LM head over each group's
+        vocabulary (``vocab_head.install``); the drafter borrows the same module. The outcome is agreed over the world
+        (a refusal on any rank raises on every rank). Returns what happened, for the log."""
+        if not vocab_head_on():
+            return "off"
+        from . import vocab_head as _vocab_head
+
+        failure: Optional[BaseException] = None
+        what = "off"
+        try:
+            what = _vocab_head.install(self.llm.lm_head, self._group_view)
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
+            failure = exc
+        _agree_stage(self._hyb_world, "vocab_head (E3 group vocabulary head)", failure)
+        logger.info(f"{TAG} rank {self._hyb_world.rank}: E3 {what}")
+        return what

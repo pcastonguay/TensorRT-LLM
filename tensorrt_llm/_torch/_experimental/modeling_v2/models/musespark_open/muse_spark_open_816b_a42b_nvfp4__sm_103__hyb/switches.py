@@ -49,8 +49,11 @@ HYB_UNPOOL_ROWS = "HYB_UNPOOL_ROWS"
 HYB_EXPERT_PLACEMENT = "HYB_EXPERT_PLACEMENT"
 #: The placement file of ``HYB_EXPERT_PLACEMENT`` (a value, not a switch; read only when the item is on).
 EXPERT_PLACEMENT_FILE_ENV = "TRTLLM_MSO_HYB_EXPERT_PLACEMENT_FILE"
+#: E3: the LM head split over the vocabulary across each group, logits all-gathered over the group (``vocab_head.py``;
+#: default off: ``TRTLLM_MSO_ENABLE_HYB_VOCAB_HEAD=1``).
+HYB_VOCAB_HEAD = "HYB_VOCAB_HEAD"
 #: Every item this module reads.
-ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_EXPERT_PLACEMENT})
+ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS, HYB_EXPERT_PLACEMENT, HYB_VOCAB_HEAD})
 
 
 def is_set(name: str, value: str) -> bool:
