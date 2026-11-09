@@ -99,6 +99,22 @@ def _dep(m: Any) -> bool:
     return is_dep(m)
 
 
+def _hybrid_attn_tp(m: Any) -> int:
+    """Ranks per attention-DP group (``TRTLLM_ADPTP_ATTN_TP``) of an attention-DP mapping, else 1."""
+    if not getattr(m, "enable_attention_dp", False):
+        return 1
+    from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep.engagement import adp_group_tp
+
+    return adp_group_tp(m)
+
+
+def _hybrid(m: Any) -> bool:
+    """Attention DP regrouped into attention-TP groups (``TRTLLM_ADPTP_ATTN_TP`` > 1, DPxTPy-EP: e.g. DP8TP4-EP32).
+    Checked before ``_dep``, because a grouped mapping has the DEP shape (world == tp == moe_ep under attention
+    DP); ``engagement.is_dep`` refuses it too."""
+    return _hybrid_attn_tp(m) > 1
+
+
 def _dep_routed() -> bool:
     """Whether the DEP target takes its topology. Off by default: ``TRTLLM_MSO_ENABLE_DEP=1`` opts in, and
     ``TRTLLM_MSO_DISABLE_DEP=1`` keeps the built-in model even then."""
@@ -147,6 +163,16 @@ def route(
     capability = tuple(compute_capability)
     served = capability in (_SM103, _SM107) and shape == _SHAPE and _tep(mapping)
     if not served:
+        # Attention-DP groups (DPxTPy): no target yet; the built-in implementation serves
+        # them. Decided before the DEP test below, which the same mapping would pass.
+        if _hybrid(mapping):
+            raise NoTarget(
+                f"attention-DP groups of {_hybrid_attn_tp(mapping)} ranks (TRTLLM_ADPTP_ATTN_TP) over "
+                f"ws={mapping.world_size} tp={mapping.tp_size} moe_ep={mapping.moe_ep_size}: no "
+                "musespark_open target serves grouped attention DP yet; the built-in MuseSparkOpen "
+                "implementation runs it"
+            )
+
         # The generation worker on sm107 with attention DP over every rank and the experts
         # split over all of them (DEP4/8/16/32), opt-in (TRTLLM_MSO_ENABLE_DEP=1). The target
         # checks the rest of the deployment (MoE identity, KV and checkpoint formats) when built.

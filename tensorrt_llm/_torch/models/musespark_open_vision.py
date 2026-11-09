@@ -79,6 +79,7 @@ from torch import nn
 
 from ..._utils import prefer_pinned
 from ...logger import logger
+from .. import adp_groups
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PredefinedAttentionMask
@@ -354,9 +355,10 @@ class MuseSparkOpenVisionAttention(Attention):
             # gets from skip_bias_add.
             dense_bias=True,
             config=model_config,
-            reduce_output=(
-                not model_config.mapping.enable_attention_dp and model_config.mapping.tp_size > 1
-            ),
+            # Reduce whenever the heads are split: plain TP, or attention-DP
+            # groups (adp_groups, TRTLLM_ADPTP_ATTN_TP; the stock attention-DP
+            # answer, no split and no reduction, otherwise).
+            reduce_output=adp_groups.attn_tp_size(model_config.mapping) > 1,
         )
 
     def forward(  # type: ignore[override]

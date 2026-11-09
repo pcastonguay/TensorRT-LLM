@@ -23,6 +23,7 @@ from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
 from ...models.modeling_utils import QuantConfig
+from .. import adp_groups
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..distributed.communicator import pp_recv_tensors, pp_send_tensors
@@ -1567,7 +1568,8 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
         weights = rename_weights_with_regex(params_map, weights)
         logger.info(f"Renamed weights with params_map: {params_map}")
 
-    tp_size = 1 if model.model_config.mapping.enable_attention_dp else model.model_config.mapping.tp_size
+    # KV heads are split over the attention TP: tp, 1 under attention DP, or the group under attention-DP groups.
+    tp_size = adp_groups.attn_tp_size(model.model_config.mapping)
     num_kv_heads = model.config.num_key_value_heads if hasattr(
         model.config, 'num_key_value_heads'
     ) and model.config.num_key_value_heads is not None else model.config.num_attention_heads

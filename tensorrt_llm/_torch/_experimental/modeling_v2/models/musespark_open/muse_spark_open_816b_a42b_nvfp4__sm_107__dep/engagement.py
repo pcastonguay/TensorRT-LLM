@@ -12,7 +12,11 @@ Kept free of torch and of modeling imports so the checks run on CPU against stub
 from __future__ import annotations
 
 import collections
+import importlib
+import importlib.util
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 #: The GPU architecture the target is written for (sm107).
@@ -49,9 +53,41 @@ def _name(value: Any) -> str:
     return str(getattr(value, "value", value))
 
 
-def is_dep(m: Any) -> bool:
+_ADP_GROUPS = "tensorrt_llm._torch.adp_groups"
+
+
+def _adp_groups() -> Any:
+    """``tensorrt_llm._torch.adp_groups`` (pure Python). Imported normally inside the package; loaded from its file
+    when this module runs outside it (the torch-free CPU tests load the target's modules under a synthetic package)."""
+    module = sys.modules.get(_ADP_GROUPS)
+    if module is not None:
+        return module
+    if (__package__ or "").startswith("tensorrt_llm."):
+        return importlib.import_module(_ADP_GROUPS)
+    name = "_mso_dep_adp_groups"
+    module = sys.modules.get(name)
+    if module is None:
+        path = Path(__file__).resolve().parents[5] / "adp_groups.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+def adp_group_tp(m: Any, environ: Optional[Mapping[str, str]] = None) -> int:
+    """Ranks per attention-DP group of ``m`` (``TRTLLM_ADPTP_ATTN_TP``): 1 for plain attention DP or no attention DP.
+    Raises when the switch is set and an attention-DP ``m`` cannot be grouped (``adp_groups.group_attn_tp``)."""
+    return _adp_groups().group_attn_tp(m, environ)
+
+
+def is_dep(m: Any, environ: Optional[Mapping[str, str]] = None) -> bool:
     """The DEP generation topology: one attention-DP group over every rank, the routed experts split over all of them
-    by expert parallelism (DEP4 / DEP8 / DEP16 / DEP32), no pipeline or context parallelism."""
+    by expert parallelism (DEP4 / DEP8 / DEP16 / DEP32), no pipeline or context parallelism.
+
+    Attention-DP groups (``TRTLLM_ADPTP_ATTN_TP`` > 1: DPxTPy, attention tensor-parallel inside each group) are not
+    DEP: the target's attention, KV and MoE row layouts are written for one row set per rank, so a grouped mapping is
+    refused here (and routes to the built-in implementation, ``routing._hybrid``)."""
     return bool(
         getattr(m, "enable_attention_dp", False)
         and m.world_size in DEP_SIZES
@@ -60,6 +96,7 @@ def is_dep(m: Any) -> bool:
         and m.moe_tp_size == 1
         and m.pp_size == 1
         and m.cp_size == 1
+        and adp_group_tp(m, environ) == 1
     )
 
 
@@ -94,8 +131,13 @@ def deployment_mismatch(
     must be ``SM``.
     """
     reasons = []
-    if not is_dep(mapping):
+    if not is_dep(mapping, environ):
         reasons.append(f"topology {describe_mapping(mapping)} is not DEP{DEP_SIZES}")
+        if getattr(mapping, "enable_attention_dp", False) and adp_group_tp(mapping, environ) > 1:
+            reasons.append(
+                f"attention-DP groups of {adp_group_tp(mapping, environ)} ranks (TRTLLM_ADPTP_ATTN_TP) run on the "
+                "built-in implementation, not on this target"
+            )
     if getattr(mapping, "enable_lm_head_tp_in_adp", False):
         reasons.append(
             "enable_lm_head_tp_in_adp is set (the DFlash drafter shares the target head; a vocab-sharded head "

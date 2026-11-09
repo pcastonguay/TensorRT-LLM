@@ -91,6 +91,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ...models.modeling_utils import QuantAlgo, QuantConfig
+from .. import adp_groups
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import (
     PositionalEmbeddingParams,
@@ -2024,6 +2025,19 @@ class MuseSparkOpenAttention(QKNormRoPEAttention):
         )
 
 
+def adp_group_mapping(mapping: Mapping, attn_tp: int) -> Mapping:
+    """The plain-TP mapping over this rank's attention-DP group (t consecutive
+    ranks), for the group's collectives; the groups are its ``pp`` dimension,
+    the same layout ``Attention`` builds its output-projection mapping with."""
+    return Mapping(
+        world_size=mapping.world_size,
+        rank=mapping.rank,
+        gpus_per_node=mapping.gpus_per_node,
+        tp_size=attn_tp,
+        pp_size=mapping.world_size // attn_tp,
+    )
+
+
 def _pad_sequence_parallel_tokens(tensor: torch.Tensor, tp_size: int) -> torch.Tensor:
     """Pad the token dimension for equal-size TP shards, preserving real rows."""
     padding = -tensor.shape[0] % tp_size
@@ -2147,6 +2161,16 @@ class MuseSparkOpenMoE(nn.Module):
             and torch.cuda.is_available()
             and fused_kernels_supported(torch.cuda.get_device_capability())
         )
+        # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t; 1 = stock):
+        # the t ranks of a group hold the same rows (their attention is TP over
+        # the group), so each rank sends only its 1/t row slice through this
+        # block and the group all-gathers the result (``_forward_group_rows``).
+        # The experts stay expert-parallel over every rank, which is the
+        # attention-DP layout the checks below accept.
+        self._adp_group_tp = adp_groups.group_attn_tp(self.mapping)
+        self._adp_group_mapping = None
+        if self._adp_group_tp > 1:
+            self._adp_group_mapping = adp_group_mapping(self.mapping, self._adp_group_tp)
         # EP reduces normalized local experts; pure TP must instead reduce
         # each expert's FC2 partials before its nonlinear normalization.
         pure_ep = self.mapping.moe_tp_size == 1 and (
@@ -2314,7 +2338,7 @@ class MuseSparkOpenMoE(nn.Module):
         self.nvtx = LayerNvtx(
             "moe",
             layer_idx,
-            ("router", "pool", "experts", "finalize", "all_reduce", "unpool"),
+            ("router", "pool", "experts", "finalize", "all_reduce", "unpool", "group_gather"),
         )
         self._pool_gather_workspace: "ProjectionGatherWorkspace | None" = None
         self._unpool_gather_workspace: "ProjectionGatherWorkspace | None" = None
@@ -2571,13 +2595,76 @@ class MuseSparkOpenMoE(nn.Module):
             ),
         )
 
+    def _forward_group_rows(
+        self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata
+    ) -> torch.Tensor:
+        """The MoE block under attention-DP groups of t ranks.
+
+        Every rank of a group holds the group's rows (bitwise: the attention
+        output projection all-reduces over the group and everything before it
+        is replicated). This rank takes its ``1/t`` row slice
+        (``adp_groups.row_slice``) through the whole stock block -- router,
+        pool, pre-expert norm, expert-parallel experts over every rank,
+        per-expert post-norm, top-k sum, unpool -- and the group all-gathers
+        the unpooled rows, so every rank of the group returns the same bytes
+        for all of the group's rows.
+
+        Exact by construction: every step of the block is row-wise (the router,
+        pool and unpool are per-row projections; the per-expert RMSNorm and the
+        top-k sum are per (token, expert) and per token; the experts see each
+        row once, from exactly one rank of its group), so slicing rows before
+        the router and gathering after the unpool is the same function. Only
+        GEMM shapes change (M is 1/t), i.e. at most the reduction order.
+
+        The expert dispatch sees each rank's slice width
+        (``adp_groups.sliced_rank_tokens``). The last slices are padded with
+        zero rows when the group's rows do not divide by t; a zero row routes
+        like any row (all logits 0, the expert bias decides), its expert
+        outputs are zero (no biases) and its unpooled row is dropped after the
+        gather, so it costs expert capacity only.
+        """
+        t = self._adp_group_tp
+        rows = int(hidden_states.shape[0])
+        start, stop, width = adp_groups.row_slice(rows, t, adp_groups.attn_tp_rank(self.mapping))
+        local = hidden_states[start:stop]
+        if stop - start < width:
+            local = torch.cat([local, local.new_zeros(width - (stop - start), *local.shape[1:])])
+        stock = getattr(attn_metadata, "all_rank_num_tokens", None)
+        if stock is not None:
+            attn_metadata.all_rank_num_tokens = adp_groups.sliced_rank_tokens(stock, t)
+        try:
+            out = self._forward_rows(local.contiguous(), attn_metadata)
+        finally:
+            if stock is not None:
+                attn_metadata.all_rank_num_tokens = stock
+        with self.nvtx("group_gather"):
+            out = allgather(out.contiguous(), self._adp_group_mapping, dim=0)
+        return out[:rows]
+
+    def _forward_rows(
+        self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata
+    ) -> torch.Tensor:
+        """The stock block on ``hidden_states`` (this rank's slice under groups)."""
+        return self.forward(hidden_states, attn_metadata, _group_slice=True)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         attn_metadata: AttentionMetadata,
         *,
         sp_num_tokens: Optional[int] = None,
+        _group_slice: bool = False,
     ) -> torch.Tensor:
+        # Attention-DP groups: this rank's row slice, then the group gather
+        # (``_forward_group_rows``, which re-enters here with _group_slice).
+        # getattr: modules built without __init__ (tests) keep the stock path.
+        if not _group_slice and getattr(self, "_adp_group_tp", 1) > 1:
+            if sp_num_tokens is not None:
+                raise ValueError(
+                    "Prefill sequence parallelism and attention-DP groups are exclusive "
+                    f"({adp_groups.ENV}={self._adp_group_tp})"
+                )
+            return self._forward_group_rows(hidden_states, attn_metadata)
         num_tokens = hidden_states.shape[0] if sp_num_tokens is None else sp_num_tokens
         finalize_ar_used = False
         routing_method = self.experts.routing_method

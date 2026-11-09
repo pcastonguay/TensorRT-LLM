@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 import torch
 from torch import nn
 
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import \
     CheckpointCatalog
@@ -76,7 +77,9 @@ class BaseWeightMapper(ABC):
         if not hasattr(model, 'config'):
             raise ValueError("model must have a config attribute")
 
-        self._tp_size = 1 if model.model_config.mapping.enable_attention_dp else model.model_config.mapping.tp_size
+        # The attention TP the KV heads are split over (KV-head duplication): tp, 1 under attention DP, or the
+        # group size under attention-DP groups (adp_groups).
+        self._tp_size = adp_groups.attn_tp_size(model.model_config.mapping)
 
         self.map_weights()
 
