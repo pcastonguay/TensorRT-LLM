@@ -415,6 +415,17 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
             f"(row slice + group all-gather), router overlap on {overlap} layers; S1b wide hop {wide}; "
             f"S1d unpool_rows {rows}"
         )
+        # E9: the built-in MUSESPARK_OPEN_SMALL_BF16X3_ROUTER (router 5b) serves the row slice's 9..128-row router
+        # calls; logged only when on, so the default log is unchanged.
+        bf16x3 = sum(
+            1
+            for layer in text_model.layers
+            if getattr(getattr(layer, "feed_forward", None), "_small_bf16x3_router", None) is not None
+        )
+        if bf16x3:
+            logger.info(
+                f"{TAG} rank {world.rank}: router_bf16x3_small({bf16x3} MoE layers, NUMERIC) on the row slice"
+            )
 
     def _compose(self, text_model, model_config, mode, compositions, capability, view):
         """``dispatch.compose`` on the group view over the S0 compositions: (plan, None) or (NO_PATHS, error)."""

@@ -61,6 +61,9 @@ lever can be A/B'd on one image; see the ``_*_enabled`` helpers for rationale):
 - ``MUSESPARK_OPEN_EP_PREPARE_OVERLAP`` (default off): overlap the router with the
   pool projection also on MoE layers that have a communication strategy (attention
   DP + EP all-to-all). Same kernels on two streams: bitwise.
+- ``MUSESPARK_OPEN_SMALL_BF16X3_ROUTER`` (default off): router logits of 9..128-row
+  calls on the BF16x3 split-K GEMM (the TEP target's ``router_gemm`` op) instead of
+  the TF32x3 tensor-core kernel. FP32-accurate, not bit-identical (reduction order).
 - ``MUSESPARK_OPEN_LARGE_NORM_GATE`` (default off): fuse H64 attention norm/gate with
   the reference reduction order above 128 tokens.
 - ``MUSESPARK_OPEN_OVERLAP_SP_PROJECTION`` (default off): overlap two output-projection
@@ -880,6 +883,60 @@ def _ep_prepare_overlap_enabled() -> bool:
         "yes",
         "on",
     )
+
+
+#: The row range of ``MUSESPARK_OPEN_SMALL_BF16X3_ROUTER``: the TEP ``router_gemm``
+#: op's minimum (one request's 8 rows stay on the CUDA-core projection) up to the
+#: built-in tensor-core router's maximum (above it ``MUSESPARK_OPEN_BF16X3_ROUTER``).
+_SMALL_BF16X3_ROUTER_MIN_ROWS = 9
+_SMALL_BF16X3_ROUTER_MAX_ROWS = 128
+
+
+def _small_bf16x3_router_enabled() -> bool:
+    """Whether MUSESPARK_OPEN_SMALL_BF16X3_ROUTER names a truthy value (default off)."""
+    return os.environ.get("MUSESPARK_OPEN_SMALL_BF16X3_ROUTER", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _small_bf16x3_router_op():
+    """The BF16x3 router GEMM for 9..128-row calls, or None when the switch is off.
+
+    Reuses the TEP target's ``ops/moe/router_gemm`` entry: the tree's CuTe
+    ``Sm100BF16x3RouterGemm`` with one wave of K splits (``SMs // 2`` for one
+    row tile, for every call of 9..128 rows) and a Triton tree sum
+    with the metap multiplier folded in. Each FP32 weight is split exactly into
+    three BF16 terms, so the only rounding is FP32 accumulation; its order
+    differs from the TF32x3 kernel's, so logits are FP32-accurate but not
+    bit-identical, and an exact top-8 tie can resolve differently
+    (reduction-order class: gate on GSM8K + natural acceptance). A row's logits do
+    not depend on the call's other rows across 9..128 rows (fixed split count).
+
+    Raises:
+        RuntimeError: the switch is on and the current device is not one the op
+            is certified on (sm_103 / sm_107).
+    """
+    if not _small_bf16x3_router_enabled() or not torch.cuda.is_available():
+        return None
+    from .._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.ops.moe import (  # noqa: E501
+        router_gemm as _router_gemm,
+    )
+
+    major, minor = torch.cuda.get_device_capability()
+    arch = f"sm_{major}{minor}"
+    if arch not in {a.value for a in _router_gemm.RouterGemm.ARCHS} or not (
+        _router_gemm.MIN_ROWS <= _SMALL_BF16X3_ROUTER_MIN_ROWS
+        and _SMALL_BF16X3_ROUTER_MAX_ROWS <= _router_gemm.MAX_ROWS
+    ):
+        raise RuntimeError(
+            f"MUSESPARK_OPEN_SMALL_BF16X3_ROUTER=1: the BF16x3 router op is certified on "
+            f"{sorted(a.value for a in _router_gemm.RouterGemm.ARCHS)}, not {arch}; "
+            "unset the switch"
+        )
+    return _router_gemm.router_gemm
 
 
 def _fused_pre_expert_quant_enabled() -> bool:
@@ -2188,8 +2245,9 @@ class MuseSparkOpenMoE(nn.Module):
             and torch.cuda.is_available()
             and fused_kernels_supported(torch.cuda.get_device_capability())
         )
-        # Resolved once here, before warmup and any graph capture.
+        # Both resolved once here, before warmup and any graph capture.
         self._ep_prepare_overlap = _ep_prepare_overlap_enabled()
+        self._small_bf16x3_router = _small_bf16x3_router_op()
         # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t; 1 = stock):
         # the t ranks of a group hold the same rows (their attention is TP over
         # the group), so each rank sends only its 1/t row slice through this
@@ -2425,6 +2483,28 @@ class MuseSparkOpenMoE(nn.Module):
             # Split long accumulation chains even when occupancy needs no split.
             # Weights remain FP32 and are read afresh on every graph replay.
             return bf16x3_router_gemm(hidden_states, weight, min_split_k=4) * self.metap_multiplier
+        small_bf16x3 = getattr(self, "_small_bf16x3_router", None)
+        if (
+            small_bf16x3 is not None
+            and weight is not None
+            and not torch.compiler.is_compiling()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and _SMALL_BF16X3_ROUTER_MIN_ROWS
+            <= hidden_states.shape[0]
+            <= _SMALL_BF16X3_ROUTER_MAX_ROWS
+            and hidden_states.shape[1] == 8192
+            and hidden_states.is_contiguous()
+            and weight.device == hidden_states.device
+            and weight.dtype == torch.float32
+            and weight.shape == (256, 8192)
+            and weight.is_contiguous()
+        ):
+            # MUSESPARK_OPEN_SMALL_BF16X3_ROUTER (``_small_bf16x3_router_op``):
+            # exact BF16x3 products, FP32 accumulation, multiplier in FP32 after
+            # the split-K sum. Weights are read on every call (graph-safe).
+            return small_bf16x3(hidden_states, weight, float(self.metap_multiplier))
         tensorcore = hidden_states.ndim == 2 and 16 <= hidden_states.shape[0] <= 128
         if (
             weight is not None
