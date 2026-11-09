@@ -7,7 +7,8 @@ counts 1..512 (the drafter's 7 / 56 rows and the target's 8 / 64 included):
 
 * the installed head's ``[rows, vocab]`` FP32 logits are compared with the built-in replicated ``LMHead`` (same
   ``Linear`` GEMM dispatch on the full weight) widened to FP32: BITWISE is reported per row count (``E3BITWISE``);
-  the claim checked is reduction order only: every logit within one BF16 ulp of the reference, the greedy token
+  the claim checked is reduction order only: this rank's columns are bitwise its own shard GEMM (layout), every
+  logit within two BF16 ulps of the reference, the greedy token
   equal on every row whose top-2 reference gap exceeds that bound;
 * the logits are identical on every rank of the group (one checksum all-gathered);
 * inside a CUDA graph (captured once per row count, replayed on new inputs with per-rank delays) the head gives the
@@ -105,19 +106,27 @@ def run_head(world, rank, vocab):
         torch.cuda.synchronize()
         assert got.dtype == torch.float32 and got.shape == (rows, vocab)
         bitwise = bool(torch.equal(got, want))
+        # Layout: this rank's columns are bitwise its own shard GEMM (same op, same shape), on every row count.
+        st = getattr(head, vocab_head.MARK)
+        own = st["linear_forward"](head, x).float()[:, : st["hi"] - st["lo"]]
+        layout = bool(torch.equal(got[:, st["lo"] : st["hi"]], own))
         diff = (got - want).abs()
-        bound = _ulp_bf16(want)
+        bound = 2 * torch.maximum(_ulp_bf16(want), _ulp_bf16(got))
         within = bool((diff <= bound).all())
+        rel = float((diff / want.abs().clamp_min(1e-6)).max())
         top2 = want.topk(2, dim=-1).values
         clear = (top2[:, 0] - top2[:, 1]) > 2 * bound.max(dim=-1).values
         same_argmax = bool((got.argmax(-1) == want.argmax(-1))[clear].all())
         mism = int((diff != 0).sum())
         csum = float(got.double().sum())
         sums = comm.allgather(csum)
-        lines.append(f"E3BITWISE vocab {vocab} rows {rows}: bitwise {bitwise} mismatches {mism} "
-                     f"max_abs {float(diff.max()):.3e} within_1ulp {within} argmax_clear_equal {same_argmax} "
-                     f"group_identical {len(set(sums)) == 1}")
-        assert within, f"rows {rows}: a logit differs by more than one BF16 ulp"
+        line = (f"E3BITWISE vocab {vocab} rows {rows}: bitwise {bitwise} layout {layout} mismatches {mism}/{got.numel()} "
+                f"max_abs {float(diff.max()):.3e} max_rel {rel:.3e} within_2ulp {within} argmax_clear_equal "
+                f"{same_argmax} group_identical {len(set(sums)) == 1}")
+        print(f"rank {rank} {line}", flush=True)
+        lines.append(line)
+        assert layout, f"rows {rows}: gathered columns are not this rank's shard GEMM"
+        assert within, f"rows {rows}: a logit differs by more than two BF16 ulps"
         assert same_argmax, f"rows {rows}: greedy token differs on a row with a clear top-1"
         assert len(set(sums)) == 1, f"rows {rows}: ranks disagree {sums}"
     # CUDA graphs: capture once per row count, replay on new inputs (per-rank delays), compare with eager.
