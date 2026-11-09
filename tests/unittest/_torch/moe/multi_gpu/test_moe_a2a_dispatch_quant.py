@@ -66,8 +66,12 @@ def run_rank(world):
         a2a = MoeAlltoAll(mapping=mapping, max_num_tokens=MAX_TOKENS, top_k=TOP_K, num_slots=NUM_EXPERTS,
                           workspace_size_per_rank=512 * 1024 * 1024)
 
+        # getattr: an attribute chain through torch's "ops" in a function cloudpickle ships makes it try to pickle
+        # the _Ops object registered in sys.modules
+        trtllm_ops = getattr(getattr(torch, "ops"), "trtllm")
+
         def op(experts, payloads, rt, scale):
-            recv, _, _ = torch.ops.trtllm.moe_a2a_dispatch(experts, payloads, a2a.workspace, a2a.metainfo, rt,
+            recv, _, _ = trtllm_ops.moe_a2a_dispatch(experts, payloads, a2a.workspace, a2a.metainfo, rt,
                                                            rank, world, TOP_K, NUM_EXPERTS, None, False, None, None,
                                                            False, None, scale)
             return [r.clone() for r in recv]
@@ -79,7 +83,7 @@ def run_rank(world):
             experts, x, fs = _inputs(rank, i, n, mode)
             scale = torch.tensor([s], dtype=torch.float32, device="cuda")
             if n:
-                fp4, sf = torch.ops.trtllm.fp4_quantize(x, scale, 16, False, False)
+                fp4, sf = trtllm_ops.fp4_quantize(x, scale, 16, False, False)
                 sf = sf.view(n, -1)
             else:
                 fp4 = torch.empty(0, COLS // 2, dtype=torch.uint8, device="cuda")

@@ -86,7 +86,7 @@ def test_cpp_drift_guard():
     op = (REPO / "cpp/tensorrt_llm/thop/moe/communication/moeAlltoAllOp.cpp").read_text()
     ker = (REPO / "cpp/tensorrt_llm/kernels/moe/communication/moeAlltoAllKernels.cu").read_text()
     assert f'std::getenv("{ENV}")' in op and 'std::string(v) == "1"' in op
-    assert op.count("TORCH_CHECK(!useCftCountedWrites && !enableRankMask") == 1
+    assert op.count("TLLM_MOE_A2A_FOLD_PREPARE=1 needs the fence dispatch without the rank mask") == 1
     assert op.count("TORCH_CHECK(!params.use_cft_for_combine && !enableRankMask") == 1
     assert "if (!params.fold_prepare)\n    {\n        moe_a2a_prepare_dispatch_launch(params);" in op
     assert "if (!params.fold_prepare || params.prepare_num_tokens > 0)" in op
