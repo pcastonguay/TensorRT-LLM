@@ -11,19 +11,42 @@ its id where it is read. The environment is read once, at import, so every rank 
 same setting (a step must not change its graph mid-run).
 
 Values (case-insensitive, surrounding blanks ignored): ``1`` / ``true`` / ``on`` / ``yes`` set a switch; empty /
-``0`` / ``false`` / ``off`` / ``no`` leave it unset; anything else raises at import, naming the variable, so a typo
-fails loudly instead of silently turning an item on or off.
+``0`` / ``false`` / ``off`` / ``no`` leave it unset; anything else is malformed.
+
+Scope (review F6): this module reads only the variables of its own items (``ITEMS``); other targets' switches
+(``TRTLLM_MSO_ENABLE_DEP``, ...) are theirs to read. A malformed value never raises at import -- routing imports this
+module for every grouped deployment, and a deployment that leaves the hybrid off must keep getting the built-in
+model, whatever else is set. It raises where it matters, naming the variable:
+
+* the opt-in pair (``TRTLLM_MSO_ENABLE_HYB`` / ``TRTLLM_MSO_DISABLE_HYB``) when routing reads it (``enabled(HYB)``),
+  so a typo in the hybrid's own switch still fails loudly instead of silently keeping the built-in model;
+* an item's own pair when the target reads that item (``enabled`` / ``disabled``), and every item's pair when the
+  target is built (``check_items``): once opted in, a typo in any hybrid item fails loudly.
 """
 
 from __future__ import annotations
 
 import os
-from typing import FrozenSet, Mapping
+from typing import Dict, FrozenSet, Mapping, Tuple
 
 ENABLE_PREFIX = "TRTLLM_MSO_ENABLE_"
 DISABLE_PREFIX = "TRTLLM_MSO_DISABLE_"
 _SET = frozenset(("1", "true", "on", "yes"))
 _UNSET = frozenset(("", "0", "false", "off", "no"))
+
+# Item ids.
+#: Route attention-DP groups of TP4 to this target (default off).
+HYB = "HYB"
+#: S0b router 5a: the router beside the pool GEMM on the built-in MoE's EP layers (default on inside this target).
+HYB_ROUTER_OVERLAP = "HYB_ROUTER_OVERLAP"
+#: S1b: the multi-request post-attention hop (9..1024-row decode steps), its 1024-row transport built at load
+#: (default on inside this target).
+HYB_WIDE_HOP = "HYB_WIDE_HOP"
+#: S1d: the per-layer MoE group all-gather folded into the post-FFN boundary (row-slice unpool transport; default on
+#: inside this target).
+HYB_UNPOOL_ROWS = "HYB_UNPOOL_ROWS"
+#: Every item this module reads.
+ITEMS: FrozenSet[str] = frozenset({HYB, HYB_ROUTER_OVERLAP, HYB_WIDE_HOP, HYB_UNPOOL_ROWS})
 
 
 def is_set(name: str, value: str) -> bool:
@@ -39,7 +62,7 @@ def is_set(name: str, value: str) -> bool:
 
 
 def read(environ: Mapping[str, str], prefix: str) -> FrozenSet[str]:
-    """The item ids whose ``<prefix><ID>`` variable is set in ``environ``."""
+    """The item ids whose ``<prefix><ID>`` variable is set in ``environ`` (any id; raises on a malformed value)."""
     return frozenset(
         name[len(prefix) :]
         for name, value in environ.items()
@@ -47,25 +70,62 @@ def read(environ: Mapping[str, str], prefix: str) -> FrozenSet[str]:
     )
 
 
-# The item ids switched on / off in this process, read once at import.
-_ENABLED: FrozenSet[str] = read(os.environ, ENABLE_PREFIX)
-_DISABLED: FrozenSet[str] = read(os.environ, DISABLE_PREFIX)
+def scan(
+    environ: Mapping[str, str], items: FrozenSet[str] = ITEMS
+) -> Tuple[FrozenSet[str], FrozenSet[str], Dict[str, str]]:
+    """``(enabled, disabled, malformed)`` over the variables of ``items`` only; never raises.
+
+    ``malformed`` maps each malformed variable of an item to the error ``is_set`` gives for it.
+    """
+    enabled, disabled, malformed = set(), set(), {}
+    for item in items:
+        for prefix, out in ((ENABLE_PREFIX, enabled), (DISABLE_PREFIX, disabled)):
+            name = prefix + item
+            value = environ.get(name)
+            if value is None:
+                continue
+            try:
+                if is_set(name, value):
+                    out.add(item)
+            except ValueError as error:
+                malformed[name] = str(error)
+    return frozenset(enabled), frozenset(disabled), malformed
+
+
+# The item ids switched on / off in this process, and the malformed variables, read once at import.
+_ENABLED, _DISABLED, _MALFORMED = scan(os.environ)
+
+
+def _check(item_id: str) -> None:
+    """Raise when one of ``item_id``'s two variables is malformed."""
+    bad = [
+        _MALFORMED[name]
+        for name in (ENABLE_PREFIX + item_id, DISABLE_PREFIX + item_id)
+        if name in _MALFORMED
+    ]
+    if bad:
+        raise ValueError("; ".join(bad))
+
+
+def check_items() -> None:
+    """Raise, naming every malformed variable of this target's items (called when the target is built)."""
+    if _MALFORMED:
+        raise ValueError("; ".join(_MALFORMED[name] for name in sorted(_MALFORMED)))
 
 
 def enabled(item_id: str) -> bool:
-    """Whether a default-off item is on: ``TRTLLM_MSO_ENABLE_<item_id>`` set and its disable switch unset."""
+    """Whether a default-off item is on: ``TRTLLM_MSO_ENABLE_<item_id>`` set and its disable switch unset.
+
+    Raises (ValueError) when one of the item's own two variables is malformed.
+    """
+    _check(item_id)
     return item_id in _ENABLED and item_id not in _DISABLED
 
 
 def disabled(item_id: str) -> bool:
-    """Whether ``TRTLLM_MSO_DISABLE_<item_id>`` turned a default-on item off."""
+    """Whether ``TRTLLM_MSO_DISABLE_<item_id>`` turned a default-on item off.
+
+    Raises (ValueError) when one of the item's own two variables is malformed.
+    """
+    _check(item_id)
     return item_id in _DISABLED
-
-
-# Item ids.
-#: Route attention-DP groups of TP4 to this target (default off).
-HYB = "HYB"
-#: S0b router 5a: the router beside the pool GEMM on the built-in MoE's EP layers (default on inside this target).
-HYB_ROUTER_OVERLAP = "HYB_ROUTER_OVERLAP"
-#: S0b S4: CUDA-graph padding rows routed to no expert (default on inside this target once installed).
-HYB_PAD_MASK = "HYB_PAD_MASK"

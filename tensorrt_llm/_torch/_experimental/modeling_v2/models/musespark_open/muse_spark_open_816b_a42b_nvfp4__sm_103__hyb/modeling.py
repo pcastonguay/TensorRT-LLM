@@ -30,11 +30,27 @@ hybrid MoE unchanged.
   served. S0b: router 5a (``_ep_prepare_overlap`` on every MoE layer; kill switch
   ``TRTLLM_MSO_DISABLE_HYB_ROUTER_OVERLAP=1``), bitwise.
 * Not in S0: the drafter / head / executor hooks (the built-in DFlash worker runs), the load-hook expert levers.
+
+S1 (each piece default on inside this target, each with its own kill switch):
+
+* S1b ``multi_request_post_attention_hop`` (``TRTLLM_MSO_DISABLE_HYB_WIDE_HOP=1``): the TEP wide hop on 9..1024-row
+  decode steps, with the B3 fix: its 1024-row transport is built at load (``build_wide_hop_at_load``), after a
+  world-wide agreement on whether every rank can hold it, instead of at the first step above 512 rows.
+* S1d row-slice unpool (``TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS=1``, ``moe.py``): on captured decode steps the MoE group
+  all-gather is folded into the post-FFN boundary.
+* Review F4: the group view's MNNVL workspaces share one primed group communicator (``group_view``), so the installs
+  after the plan agreement run collectives over their group only, and their outcome is agreed over the world once per
+  install stage (``_agree_stage``): a refusal in one group raises on every rank instead of leaving the other groups
+  waiting in a world-wide collective.
+* Review F6: the target's switches never raise for a deployment that leaves the target off; once it is built, a
+  malformed hybrid switch raises (``switches.check_items``).
 """
 
 from __future__ import annotations
 
 from typing import Optional
+
+import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2._router_index import (
     ModelingV2Mode,
@@ -81,23 +97,45 @@ _ERROR = "compose error: "
 _ITEM = "hyb plan: "
 
 
-def hyb_compositions(mnnvl_o_proj: bool = True):
-    """The hybrid's compositions (``levers.compositions`` over the TEP ``TARGET_PATHS``)."""
+def s1_levers() -> frozenset:
+    """The S1 TEP levers switched on in this process (``levers.HYB_S1_LEVERS`` minus their kill switches)."""
+    off = {"multi_request_post_attention_hop"} if _switches.disabled(_switches.HYB_WIDE_HOP) else set()
+    return frozenset(_levers.HYB_S1_LEVERS - off)
+
+
+def unpool_rows_on() -> bool:
+    """S1d (``moe.py``) is switched on: default on, ``TRTLLM_MSO_DISABLE_HYB_UNPOOL_ROWS=1`` turns it off."""
+    return not _switches.disabled(_switches.HYB_UNPOOL_ROWS)
+
+
+def hyb_compositions(mnnvl_o_proj: bool = True, s1=None):
+    """The hybrid's compositions (``levers.compositions`` over the TEP ``TARGET_PATHS``); ``s1`` defaults to the
+    switched-on S1 levers (``s1_levers``)."""
     return _levers.compositions(
-        TARGET_PATHS, _dispatch.TargetPaths, _dispatch.DEPENDS_ON, HYB_SM_NUMBERS, mnnvl_o_proj
+        TARGET_PATHS,
+        _dispatch.TargetPaths,
+        _dispatch.DEPENDS_ON,
+        HYB_SM_NUMBERS,
+        mnnvl_o_proj,
+        s1_levers() if s1 is None else s1,
     )
 
 
-def plan_items(plan: "_dispatch.Plan", capability) -> list:
-    """What every rank of the world must agree on (B4): the composition key, the levers and their parameters."""
+def plan_items(plan: "_dispatch.Plan", capability, unpool_rows: Optional[bool] = None) -> list:
+    """What every rank of the world must agree on (B4): the composition key, the levers and their parameters, and
+    the hybrid's own S1 installs (``unpool_rows``: S1d on / off; None leaves it out)."""
     items = [f"{_ITEM}composition sm{_dispatch.sm_of(capability)} tp4", f"{_ITEM}{plan.describe()}"]
     if plan.levers is not None:
         items.append(f"{_ITEM}lever table {plan.report()}")
         items.append(f"{_ITEM}arena {plan.levers.deployment.arena.value}")
+    if unpool_rows is not None:
+        items.append(f"{_ITEM}S1d unpool_rows {'on' if unpool_rows else 'off'}")
     return items
 
 
-def agree_world(world_mapping, plan: "_dispatch.Plan", capability, error: Optional[str]) -> None:
+def agree_world(
+    world_mapping, plan: "_dispatch.Plan", capability, error: Optional[str], unpool_rows: Optional[bool] = None
+) -> None:
     """B4: every rank of the attention-DP world runs one plan; raise on every rank otherwise.
 
     Collective over the world (``dispatch.agreed_union`` over the attention-DP mapping, whose TP group is every
@@ -107,7 +145,7 @@ def agree_world(world_mapping, plan: "_dispatch.Plan", capability, error: Option
     Raises:
         ValueError: on every rank, for any rank's compose error or any item not listed by every rank.
     """
-    local = plan_items(plan, capability)
+    local = plan_items(plan, capability, unpool_rows)
     if error is not None:
         local = local + [f"{_ERROR}{error}"]
     agreed = _dispatch.agreed_union(world_mapping, local)
@@ -120,6 +158,125 @@ def agree_world(world_mapping, plan: "_dispatch.Plan", capability, error: Option
             f"{TAG} the attention-DP groups disagree on the plan (every group must run one plan so the expert-parallel "
             "collectives and the CUDA-graph keys line up): " + "; ".join(split)
         )
+
+
+def _agree_stage(world_mapping, stage: str, error: Optional[BaseException]) -> None:
+    """Review F4: one install stage's outcome agreed over the attention-DP world; raise on every rank if any failed.
+
+    Collective over the world (``dispatch.agreed_refusal`` over the attention-DP mapping, whose TP group is every
+    rank): every rank calls it once per stage, whether its stage raised or not. The stage itself must run collectives
+    over its group only (the group communicator is primed before), so a group whose stage raised reaches this point
+    while the other groups finish theirs, and nobody waits in a collective another group skipped.
+
+    Raises:
+        ValueError: on every rank, naming every distinct failure and the ranks that saw it.
+    """
+    local = None if error is None else f"{stage}: {error}"
+    reason = _dispatch.agreed_refusal(world_mapping, local)
+    if reason is not None:
+        raise ValueError(f"{TAG} {reason}") from error
+
+
+#: Free device memory every rank must keep beyond the 1024-row hop transport to build it at load (S1b).
+WIDE_HOP_HEADROOM_BYTES = 64 * 2**20
+
+
+def build_wide_hop_at_load(wide_hop, world_mapping, free_bytes=None) -> str:
+    """S1b (the B3 fix): build the multi-request hop's 1024-row transport now, on every rank, or on none.
+
+    ``wide_hop`` is the TEP ``WideHopCall`` (``adopt``'s ``_wide_hop``), whose ``wide_factory`` would build that
+    transport at the first decode step above 512 rows -- a collective each group would reach at a different step.
+    First a world-wide agreement on whether every rank has the memory for it (``free_bytes()`` defaults to the
+    device's free memory): if any rank lacks it, no rank builds it and steps above 512 rows run the built-in o_proj
+    all-reduce on every group alike. Otherwise every rank calls the factory now (collective over its group, on the
+    primed group communicator). Either way the factory is dropped, so no step builds anything later. Returns what
+    happened, for the engagement log.
+
+    Raises:
+        ValueError / RuntimeError: from the factory (the caller agrees the stage's outcome over the world).
+    """
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.ops.allreduce import (  # noqa: E501
+        post_attn_hop_wide as _wide,
+    )
+
+    factory = wide_hop.wide_factory
+    if factory is None or wide_hop.wide is not None:
+        wide_hop.wide_factory = None
+        return "1024-row transport already built" if wide_hop.wide is not None else "no 1024-row transport"
+    _, needed = _wide.receive_layout(_group_view.ATTN_TP, _wide.MIN_ROWS, _wide.WIDE_MAX_ROWS)
+    free = (free_bytes or (lambda: torch.cuda.mem_get_info()[0]))()
+    local = None
+    if free < needed + WIDE_HOP_HEADROOM_BYTES:
+        local = (
+            f"{free / 2**20:.0f} MiB free, the 1024-row hop transport needs {needed / 2**20:.0f} MiB + "
+            f"{WIDE_HOP_HEADROOM_BYTES / 2**20:.0f} MiB of headroom"
+        )
+    reason = _dispatch.agreed_refusal(world_mapping, local)
+    wide_hop.wide_factory = None
+    if reason is not None:
+        logger.warning(
+            f"{TAG} multi_request_post_attention_hop: no {_wide.WIDE_MAX_ROWS}-row transport ({reason}); decode "
+            f"steps above {_wide.MAX_ROWS} rows run the built-in o_proj all-reduce on every group"
+        )
+        return f"no {_wide.WIDE_MAX_ROWS}-row transport ({reason})"
+    wide_hop.wide = factory()
+    return f"{_wide.WIDE_MAX_ROWS}-row transport built at load"
+
+
+def install_stages(text_model, plan, capability, world_mapping, view, rows_on: bool, adopt=None, rows_install=None):
+    """Everything the shell installs after the plan agreement, in stages agreed over the world (review F4).
+
+    1. ``adopt`` (default ``MuseSparkOpenTepModelingV2.adopt``): the plan's layer installs, every collective over the
+       group (``text_model._comm_mapping = view``; the caller primed the group communicator).
+    2. S1b (when the plan built a ``_wide_hop``): ``build_wide_hop_at_load``.
+    3. S1d (``rows_on``): ``rows_install(text_model, view)`` (default ``moe.install``), kept as
+       ``text_model._hyb_rows_unpool``.
+    4. The hybrid's prefill / decode targets (after every install they read).
+
+    Each of stages 1-3 runs inside a ``try`` whose outcome ``_agree_stage`` agrees over the world, so every rank
+    reaches the same agreements in the same order: a stage that raised on one group raises on every rank there.
+    Returns ``(wide, rows)``: what S1b and S1d did, for the engagement log.
+
+    Raises:
+        ValueError: on every rank, when a stage raised on some rank (or a target's invariant fails).
+    """
+    text_model._comm_mapping = view
+    adopted = False
+    failure: Optional[BaseException] = None
+    try:
+        if not isinstance(text_model, MuseSparkOpenTepModelingV2):
+            (adopt or MuseSparkOpenTepModelingV2.adopt)(text_model, plan, capability)
+            adopted = True
+    except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
+        failure = exc
+    _agree_stage(world_mapping, "adopt (the plan's layer installs)", failure)
+    wide = "off"
+    wide_hop = getattr(text_model, "_wide_hop", None) if adopted else None
+    if wide_hop is not None:
+        failure = None
+        try:
+            wide = build_wide_hop_at_load(wide_hop, world_mapping)
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
+            failure = exc
+        _agree_stage(world_mapping, "multi_request_post_attention_hop (1024-row transport at load)", failure)
+    rows = "off"
+    if rows_on and adopted:
+        if rows_install is None:
+            from . import moe as _moe
+
+            rows_install = _moe.install
+        failure = None
+        try:
+            text_model._hyb_rows_unpool = rows_install(text_model, view)
+            rows = f"on ({len(text_model._hyb_rows_unpool.sites)} layers)"
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the world agreement
+            failure = exc
+        _agree_stage(world_mapping, "unpool_rows (S1d row-slice unpool transport)", failure)
+    if adopted:
+        # The hybrid's targets: the TEP ones with the group-mode invariants checked (B3, row 19).
+        text_model._prefill = PrefillTarget(text_model, _dispatch.sm_of(capability))
+        text_model._decode = DecodeTarget(text_model)
+    return wide, rows
 
 
 class PrefillTarget(_tep.PrefillTarget):
@@ -141,25 +298,37 @@ class DecodeTarget(_tep.DecodeTarget):
     """The TEP core's decode specialization, per group: the same forward over the group's attention installs.
 
     B3: a lever that builds a collective transport at the first step of some row count (the multi-request hop's
-    1024-row transport, the published projections) would have each group reach a world-wide ``Split`` only when its
-    own rows hit that count. None is armed in S0; checked here, where the arming objects are read.
+    1024-row transport, the published projections) would have each group reach that construction only when its own
+    rows hit that count. The hybrid builds the multi-request hop's transport at load (S1b, ``build_wide_hop_at_load``
+    drops its factory) and never serves the published projections; checked here, where the arming objects are read.
+
+    S1d: with the row-slice unpool installed (``core._hyb_rows_unpool``), a decode forward it takes
+    (``RowsUnpool.takes``: captured, a served row count) runs with every fused site armed.
 
     Raises:
-        ValueError: at construction, if the core carries such an arming object.
+        ValueError: at construction, if the core carries a lazily built transport.
     """
 
     def __init__(self, core) -> None:
         super().__init__(core)
-        lazy = [
-            name
-            for name, armed in (
-                ("multi_request_post_attention_hop", self.wide_hop),
-                ("projection_publish", self.published_projections),
-            )
-            if armed is not None
-        ]
+        lazy = []
+        if self.wide_hop is not None and getattr(self.wide_hop, "wide_factory", None) is not None:
+            lazy.append("multi_request_post_attention_hop")
+        if self.published_projections is not None:
+            lazy.append("projection_publish")
         if lazy:
-            raise ValueError(f"{TAG} levers with a lazy world-wide transport build are armed (B3): {lazy}")
+            raise ValueError(f"{TAG} levers with a lazy collective transport build are armed (B3): {lazy}")
+        self.rows_unpool = getattr(core, "_hyb_rows_unpool", None)
+
+    def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None, **kwargs):
+        rows_unpool = self.rows_unpool
+        if rows_unpool is not None:
+            source = input_ids if input_ids is not None else inputs_embeds
+            rows = int(source.shape[0]) if source is not None else 0
+            if rows_unpool.takes(rows):
+                with rows_unpool.armed(rows):
+                    return super().forward(attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs)
+        return super().forward(attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs)
 
 
 class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep):
@@ -178,6 +347,8 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
                 disagree on (on every rank alike).
         """
         mode = resolved_mode(type(self))
+        # Review F6: once the target is built, a malformed hybrid switch fails loudly (on every rank alike).
+        _switches.check_items()
         capability = device_compute_capability()
         world = model_config.mapping
         group = _group_view.hyb_plan(world)
@@ -195,19 +366,18 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         mnnvl = _dispatch._mnnvl_o_proj_all_reduce(text_model, model_config)
         compositions = hyb_compositions(mnnvl)
         plan, error = self._compose(text_model, model_config, mode, compositions, capability, view)
-        agree_world(world, plan, capability, error)
+        rows_on = unpool_rows_on() and plan is not _dispatch.NO_PATHS
+        agree_world(world, plan, capability, error, rows_on)
         self._plan = plan
         self._mapping = view
         self._group_view = view
         # S0: no executor hooks (runtime.py refuses attention DP).
         self._runtime_hooks = None
-        # Every layer install agrees and builds its transports over the group (layers.comm_mapping).
-        text_model._comm_mapping = view
-        if not isinstance(text_model, MuseSparkOpenTepModelingV2):
-            MuseSparkOpenTepModelingV2.adopt(text_model, plan, capability)
-            # The hybrid's targets: the TEP ones with the group-mode invariants checked (B3, row 19).
-            text_model._prefill = PrefillTarget(text_model, _dispatch.sm_of(capability))
-            text_model._decode = DecodeTarget(text_model)
+        # F4: the group's communicator, made once here (a world-wide collective every rank reaches right after the
+        # plan agreement); every workspace the installs below build on the view takes a duplicate of it, so they
+        # run no world-wide collective.
+        _group_view.prime_workspace_comm(view)
+        wide, rows = install_stages(text_model, plan, capability, world, view, rows_on)
         if plan.levers is not None:
             text_model._arena_check = _arena_check(
                 getattr(self.llm, "spec_worker", None), plan.levers.deployment.arena
@@ -216,7 +386,8 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
         logger.info(
             f"{TAG} rank {world.rank}: {_group_view.describe(view)}; composition (sm{_dispatch.sm_of(capability)}, 4); "
             f"{plan.describe()}; MNNVL o_proj all-reduce {'on' if mnnvl else 'off'}; MoE built-in "
-            f"(row slice + group all-gather), router overlap on {overlap} layers"
+            f"(row slice + group all-gather), router overlap on {overlap} layers; S1b wide hop {wide}; "
+            f"S1d unpool_rows {rows}"
         )
 
     def _compose(self, text_model, model_config, mode, compositions, capability, view):
@@ -251,9 +422,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Hyb(ModelingV2MuseSparkOpen816bA4
             )
         except ValueError as exc:
             return _dispatch.NO_PATHS, str(exc)
-        unexpected = sorted(set(plan.paths) - _levers.HYB_S0_LEVERS)
+        unexpected = sorted(set(plan.paths) - (_levers.HYB_S0_LEVERS | s1_levers()))
         if unexpected:
-            return _dispatch.NO_PATHS, f"the plan carries levers outside S0: {unexpected}"
+            return _dispatch.NO_PATHS, f"the plan carries levers the hybrid does not serve: {unexpected}"
         return plan, None
 
     @staticmethod

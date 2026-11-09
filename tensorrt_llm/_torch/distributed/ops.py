@@ -178,6 +178,14 @@ def _get_mnnvl_workspace_comm(mapping: Mapping):
         pg = mapping.tp_group_pg
         assert pg is not None, "TP ProcessGroup not initialised"
         return pg
+    # A mapping that carries its own group communicator (the MSO hybrid target's group view, once primed) hands out a
+    # duplicate of it: collective over that group only, not over the session communicator. Plain mappings have no
+    # such hook and take the split below, as before.
+    hook = getattr(mapping, "mnnvl_workspace_comm", None)
+    if hook is not None:
+        comm = hook()
+        if comm is not None:
+            return comm
     return mpi_comm().Split(
         int(mapping.pp_rank * mapping.cp_size + mapping.cp_rank),
         mapping.tp_rank)

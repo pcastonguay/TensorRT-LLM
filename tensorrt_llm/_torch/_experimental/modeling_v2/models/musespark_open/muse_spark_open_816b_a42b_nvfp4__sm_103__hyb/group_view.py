@@ -14,7 +14,12 @@ attention fast paths are written for a TP4 mapping, so the hybrid target hands t
   first and last pipeline rank): the groups are not pipeline stages, ``pp`` only places them;
 * ``is_multi_node()`` means "the group's four ranks span more than one node", not "the world does": a group on one
   NVL72 tray needs no fabric handles for its transports;
-* ``enable_attention_dp`` False (inside a group attention is plain TP).
+* ``enable_attention_dp`` False (inside a group attention is plain TP);
+* ``mnnvl_workspace_comm()`` (review F4): once ``prime_workspace_comm`` ran, every MNNVL / multicast workspace built
+  on the view (``distributed.ops._get_mnnvl_workspace_comm``) gets a ``Dup`` of one group communicator -- collective
+  over the group only -- instead of a fresh ``Split`` of the world communicator, which every rank of every group
+  would have to reach. So the target's installs after load contain no world-wide collective: a group that refuses an
+  install cannot leave the other groups waiting in one (the shell then agrees the outcome once over the world).
 
 ``hyb_plan`` is the group arithmetic the routing rule and the shell check, without torch: this module imports
 ``tensorrt_llm.mapping`` only inside ``group_mapping``.
@@ -121,6 +126,45 @@ class _GroupPp:
 
     def is_multi_node(self) -> bool:
         return nodes_spanned(self.tp_group, self.gpus_per_node) > 1
+
+    def mnnvl_workspace_comm(self):
+        """A ``Dup`` of this group's primed communicator (collective over the group), or None before priming.
+
+        Read by ``tensorrt_llm._torch.distributed.ops._get_mnnvl_workspace_comm`` (MPI runs only); None keeps its
+        ``Split`` of the world communicator.
+        """
+        comm = _WORKSPACE_COMMS.get(_comm_key(self))
+        return None if comm is None else comm.Dup()
+
+
+#: The group communicator of each primed view, by ``_comm_key`` (one per process and view).
+_WORKSPACE_COMMS = {}
+
+
+def _comm_key(view: Any) -> Tuple[int, int, int, int]:
+    return (int(view.world_size), int(view.rank), int(view.tp_size), int(view.pp_size))
+
+
+def prime_workspace_comm(view: Any, split=None) -> bool:
+    """Make the view's group communicator once (a ``Split`` of the world communicator: collective over the WORLD).
+
+    Every rank must call it at the same point, before any workspace is built on the view; afterwards every
+    workspace on the view reuses it (``_GroupPp.mnnvl_workspace_comm``). ``split`` is ``(colour, key) -> comm``
+    (default: ``mpi_comm().Split``, as ``_get_mnnvl_workspace_comm`` does). Returns False when it was already primed
+    (no collective then) or when MPI is disabled (Ray: the workspaces use the TP process group, nothing to prime).
+    """
+    key = _comm_key(view)
+    if key in _WORKSPACE_COMMS:
+        return False
+    if split is None:
+        from tensorrt_llm._utils import mpi_comm, mpi_disabled
+
+        if mpi_disabled():
+            return False
+        split = mpi_comm().Split
+    # The colour and key of ``_get_mnnvl_workspace_comm`` (pp_rank = the group, tp_rank = the rank in it).
+    _WORKSPACE_COMMS[key] = split(int(view.pp_rank) * int(view.cp_size) + int(view.cp_rank), int(view.tp_rank))
+    return True
 
 
 _GROUP_CLASSES = {}
